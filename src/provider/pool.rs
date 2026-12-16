@@ -459,6 +459,58 @@ impl Pool {
         Ok(())
     }
 
+    /// Rebind an existing member joined while `@alias` was selected:
+    /// swap its client and model in place, persist when saved. The main
+    /// provider and `state.model` are the caller's concern.
+    pub fn update_member(
+        &mut self,
+        id: &str,
+        client: Provider,
+        model: String,
+        save: bool,
+    ) -> Result<()> {
+        let m = self
+            .members
+            .iter_mut()
+            .find(|m| m.spec.id == id)
+            .context("Unknown alias. Use /pool list.")?;
+        ensure!(
+            !m.spec.base.is_empty(),
+            "This pooled worker has no API endpoint to rebind."
+        );
+        ensure!(
+            m.spec.keyless || !model.contains(client.token()?),
+            "Enter a model ID, never an API key."
+        );
+        let was_saved = m.saved || save;
+        let mut next = m.spec.clone();
+        next.model = model;
+        next.keyless = client.keyless;
+        next.check()?;
+        if was_saved {
+            let key = if next.keyless {
+                None
+            } else {
+                Some(client.token()?.as_bytes())
+            };
+            Self::persist(Some(&m.spec), Some(&next), key)?;
+        }
+        if m.spec.model != next.model {
+            m.usage.set(Usage {
+                latency_ms: None,
+                ..m.usage()
+            });
+        }
+        let account = next.account();
+        let mut client = client;
+        client.scope_credential(account);
+        m.agent = next.agent();
+        m.spec = next;
+        *m.client = client;
+        m.saved = was_saved;
+        Ok(())
+    }
+
     pub fn remove(&mut self, id: &str) -> Result<()> {
         let m = self.get(id).context("Unknown alias. Use /pool.")?;
         if m.saved {

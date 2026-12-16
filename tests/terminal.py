@@ -4500,6 +4500,188 @@ else:
                 self.assertNotIn("test-only-connection", item.read_text(errors="ignore"))
         self.quit(master, proc)
 
+
+    def test_pasted_key_variants_connect_and_never_journal(self):
+        # B1 shapes via the provider picker (fresh session, no env base):
+        # comma / trailing prose / period / multiline bracketed paste.
+        # A fresh session per shape: a connected session is journal-bound
+        # to its first server, so the picker cannot rebind it.
+        self.env.update(HOME=str(self.root.parent), PATH=str(self.root.parent))
+        base = self.env.pop("TOTEMCODE_BASE_URL") + "/"
+        self.env.pop("TOTEMCLI_BASE_URL", None)
+        shapes = [
+            b"my api key is test-only-connection,\r",
+            b"use this key test-only-connection please connect it now\r",
+            b"my api key is test-only-connection.\r",
+            b"\x1b[200~please use\nmy api key is test-only-connection\n\x1b[201~\r",
+        ]
+        for i, shape in enumerate(shapes):
+            self.server.api_checks = []
+            self.server.calls.clear()
+            master, proc, prompt = self.interactive()
+            prompt()
+            os.write(master, shape)
+            def until(marker, send=b""):
+                if send:
+                    os.write(master, send)
+                buf = b""
+                end = time.monotonic() + 4
+                while marker.encode() not in buf:
+                    self.assertTrue(select.select([master], [], [], max(0, end - time.monotonic()))[0], buf[-300:])
+                    buf += os.read(master, 8192)
+                tail = buf.rsplit(b"\x1b[2K", 1)[-1]
+                self.assertNotIn(b"test-only-connection", tail)
+                return buf
+            until("Provider")
+            until("API root including", b"5\r")
+            until("Model number", (base + "\r").encode())
+            self.assertNotIn("test-only-connection", str(self.server.calls))
+            self.finish_connection(master, prompt, b"1\r")
+            self.assertTrue(self.server.api_checks)
+            self.assertEqual(self.server.api_checks[0][0], "/v1/models")
+            folder = self.root.parent / ".totemcode"
+            for item in folder.iterdir() if folder.exists() else []:
+                if item.is_file():
+                    self.assertNotIn("test-only-connection", item.read_text(errors="ignore"))
+            self.quit(master, proc)
+        self.env["TOTEMCODE_BASE_URL"] = base.rstrip("/")
+
+    def test_bare_known_prefix_key_connects(self):
+        self.env.update(HOME=str(self.root.parent), PATH=str(self.root.parent))
+        master, proc, prompt = self.interactive("--session", "secretbare")
+        prompt()
+        self.server.api_checks = []
+        self.server.calls.clear()
+        os.write(master, b"sk-testonlyconnection0123456789\r")
+        buf = b""
+        end = time.monotonic() + 4
+        while b"Model number" not in buf:
+            self.assertTrue(select.select([master], [], [], max(0, end - time.monotonic()))[0], buf[-300:])
+            buf += os.read(master, 8192)
+        self.assertNotIn("sk-testonlyconnection0123456789", str(self.server.calls))
+        self.finish_connection(master, prompt, b"1\r")
+        self.quit(master, proc)
+
+    def test_bare_discussion_tokens_go_to_chat(self):
+        self.env.update(HOME=str(self.root.parent))
+        master, proc, prompt = self.interactive("--session", "discuss")
+        prompt()
+        jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV"
+        blobs = [jwt, "aGVsbG8gd29ybGQtdGhpcyBpcyBhIHRlc3QtdG9rZW4vMTIzNDU2Nzg5MA==",
+                 "sk-learn_is_great_for_ml_pipelines_2024",
+                 "AbC123dEf456GhI789jK012LmN345OpQ678"]
+        for blob in blobs:
+            self.server.calls.clear()
+            if hasattr(self.server, "api_checks"):
+                self.server.api_checks = []
+            self.assertIn("ok \u2713", prompt(blob))
+            self.assertTrue(self.server.calls)
+            self.assertIn(blob, str(self.server.calls))
+            self.assertFalse([c for c in getattr(self.server, "api_checks", []) if c[0] == "/v1/models"])
+        self.quit(master, proc)
+
+
+    def test_pasted_key_with_attachment_discards_image_and_connects(self):
+        # M4: detection precedes the attachment guard; image discarded.
+        self.env.update(HOME=str(self.root.parent), PATH=str(self.root.parent))
+        image = self.root / "shot.png"
+        image.write_bytes(base64.b64decode(SCREENSHOT))
+        master, proc, prompt = self.interactive()
+        prompt()
+        pasted = "\x1b[200~" + str(image) + " \x1b[201~"
+        self.assertIn("[Image 1 \u00b7 PNG", prompt(pasted, image=True))
+        self.server.calls.clear()
+        os.write(master, b"my api key is test-only-connection\r")
+        buf = b""
+        end = time.monotonic() + 4
+        while b"Model number" not in buf:
+            self.assertTrue(select.select([master], [], [], max(0, end - time.monotonic()))[0], buf[-300:])
+            buf += os.read(master, 8192)
+        self.assertIn(b"Image discarded", buf)
+        self.assertNotIn("test-only-connection", str(self.server.calls))
+        self.assertFalse([c for c in self.server.calls if c[0] == "/v1/chat/completions"])
+        self.finish_connection(master, prompt, b"1\r")
+        self.quit(master, proc)
+
+    def test_pasted_key_failure_401_leaves_no_trace(self):
+        self.env.update(HOME=str(self.root.parent), PATH=str(self.root.parent))
+        self.server.api_checks = []
+        master, proc, prompt = self.interactive("--session", "secretfail")
+        prompt()
+        prompt("before failure")
+        self.server.calls.clear()
+        self.server.api_reject = 401
+        os.write(master, b"my api key is test-only-connection\r")
+        out = prompt()
+        tail = out.rsplit("\x1b[2K", 1)[-1]
+        self.assertNotIn("test-only-connection", tail)
+        del self.server.api_reject
+        self.assertNotIn("test-only-connection", str(self.server.calls))
+        journal = (self.root.parent / ".totemcode" / "secretfail.json").read_text()
+        self.assertNotIn("test-only-connection", journal)
+        os.write(master, b"\x1b[A")
+        buf = b""
+        end = time.monotonic() + 2
+        while time.monotonic() < end:
+            if select.select([master], [], [], 0.2)[0]:
+                buf += os.read(master, 8192)
+        self.assertNotIn(b"test-only-connection", buf)
+        self.assertIn(b"before failure", buf)
+        os.write(master, b"\x1b\x1b")
+        prompt()
+        self.quit(master, proc)
+
+    def test_pasted_key_decorated_erase_rows(self):
+        # pyte is unavailable in the test env; assert the emitted erase
+        # sequence covers the wrapped rows at narrow widths instead.
+        self.env.pop("NO_COLOR", None)
+        self.env.update(HOME=str(self.root.parent), PATH=str(self.root.parent))
+        for cols in (32, 80):
+            self.server.api_checks = []
+            master, proc, prompt = self.interactive("--session", f"secret{cols}", columns=cols)
+            prompt()
+            os.write(master, b"my api key is test-only-connection\r")
+            output = b""
+            deadline = time.monotonic() + 6
+            while b"Model number" not in output:
+                self.assertTrue(select.select([master], [], [], max(0, deadline - time.monotonic()))[0], output[-350:])
+                output += os.read(master, 8192)
+            import re as _re
+            ups = [int(m.group(1)) for m in _re.finditer(rb"\x1b\[(\d+)A", output)]
+            width = len("my api key is test-only-connection")
+            need = 2 + (4 + width + cols - 1) // cols
+            self.assertTrue(any(u >= need for u in ups), f"cols={cols} ups={ups} need={need}")
+            self.assertIn(b"\x1b[J", output)
+            self.finish_connection(master, prompt, b"1\r")
+            self.quit(master, proc)
+        self.env["NO_COLOR"] = "1"
+
+    def test_pool_alias_paste_updates_member_in_place(self):
+        endpoint = self.worker("poolpaste")
+        endpoint.key = "fixture-poolpaste-longtoken1"
+        master, proc, prompt = self.interactive(columns=99)
+        prompt()
+        self.add_worker(master, prompt, endpoint, "fast")
+        self.assertIn("reply from poolpaste", prompt("@fast hello"))
+        prompt("/model @fast")
+        self.assertIn("@fast", prompt("/status"))
+        endpoint.calls.clear()
+        endpoint.auth.clear()
+        os.write(master, b"my api key is fixture-poolpaste-longtoken1\r")
+        buf = b""
+        end = time.monotonic() + 4
+        while b"Model number" not in buf:
+            self.assertTrue(select.select([master], [], [], max(0, end - time.monotonic()))[0], buf[-300:])
+            buf += os.read(master, 8192)
+        self.finish_connection(master, prompt, b"1\r")
+        self.assertIn("@fast", prompt("/status"))
+        self.assertIn("@fast", prompt("/pool list"))
+        saved = (self.root.parent / ".totemcode" / "model-pool")
+        if saved.exists():
+            self.assertNotIn("fixture-poolpaste-longtoken1", saved.read_text())
+        self.assertNotIn("fixture-poolpaste-longtoken1", str(endpoint.calls))
+        self.quit(master, proc)
+
     def test_ctrl_c_confirms_exit_and_preserves_the_draft(self):
         self.env.pop("NO_COLOR")
         master, proc, prompt = self.interactive(columns=100)

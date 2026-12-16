@@ -1126,6 +1126,10 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
                 raw = command.into();
             }
         }
+        // Detect a pasted key before attachments are resolved and before
+        // anything can dispatch it to chat, journal or history. A key line
+        // carrying an image discards the image, like /connect does.
+        let key_command = !from_menu && raw.trim().starts_with('/');
         let attachments = match draft.take(&mut raw) {
             Ok(images) => images,
             Err(e) => {
@@ -1133,6 +1137,9 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
                 continue;
             }
         };
+        if !key_command && !attachments.is_empty() && connect::looks_like_key_line(raw.trim()) {
+            eprintln!("  Image discarded · connect without attachments.");
+        }
         if pasted && summon::pasted_request(raw.trim(), session.auto_review) {
             // Keep it in the editor. Only a separate submit can authorize a
             // pasted instruction that changes access, edits files or calls workers.
@@ -1159,17 +1166,28 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
             }
         }
         let line = raw.trim();
-        if attachments.is_empty()
-            && !from_menu
-            && let Some(key) = connect::pasted_key(line)
-        {
+        let key_on_line = |text: &str| {
+            text.lines()
+                .any(|row| connect::pasted_key(row).is_some() || connect::looks_like_key_line(row))
+        };
+        if !from_menu && key_on_line(line) {
             if decorated {
                 use unicode_width::UnicodeWidthStr;
-                let rows = 2 + (4 + raw.width()) / totemcli::columns().max(1);
+                let rows = erase_rows(raw.width(), totemcli::columns().max(1));
                 print!("\x1b[{rows}A\r\x1b[J");
             } else {
                 print!("\r\x1b[2K");
             }
+            let Some(key) = line
+                .lines()
+                .find_map(connect::pasted_key)
+                .or_else(|| connect::pasted_key(line))
+            else {
+                eprintln!(
+                    "  ! Key-like line erased · nothing sent. Paste the key alone to connect."
+                );
+                continue;
+            };
             let outcome = tokio::select! {
                 biased;
                 _=tokio::signal::ctrl_c()=>Err(anyhow::anyhow!("Connection cancelled.")),
@@ -1347,7 +1365,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
             if decorated && dropped.is_some() {
                 // Replace the whole dropped path (including wrapped rows) in place.
                 use unicode_width::UnicodeWidthStr;
-                let rows = 2 + (4 + raw.width()) / totemcli::columns().max(1);
+                let rows = erase_rows(raw.width(), totemcli::columns().max(1));
                 print!("\x1b[{rows}A\r\x1b[J");
             }
             let path = dropped.or_else(|| {
@@ -1632,4 +1650,37 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
     }
     println!();
     Ok(())
+}
+
+fn erase_rows(width: usize, cols: usize) -> usize {
+    // Prompt prefix occupies 4 cells ("  \u{276f} "); the cursor sits at
+    // end of input. Moving up `1 + span/cols` rows (ceil) reaches the
+    // prompt's first row at every wrap boundary; +1 margin for the
+    // cursor resting exactly on a boundary row.
+    2 + (4 + width).div_ceil(cols.max(1))
+}
+
+#[cfg(test)]
+mod erase_tests {
+    use super::erase_rows;
+
+    #[test]
+    fn erase_rows_cover_wrapped_lines() {
+        for cols in [32usize, 33, 80, 99, 120] {
+            for width in [
+                0usize, 1, 27, 28, 29, 31, 32, 33, 63, 64, 65, 76, 100, 200, 500,
+            ] {
+                let span = 4 + width;
+                let rows_needed = 1 + span.div_ceil(cols);
+                assert!(
+                    erase_rows(width, cols) >= rows_needed,
+                    "cols={cols} width={width}"
+                );
+                assert!(
+                    erase_rows(width, cols) <= rows_needed + 1,
+                    "cols={cols} width={width}"
+                );
+            }
+        }
+    }
 }

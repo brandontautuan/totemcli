@@ -113,7 +113,7 @@ fn read_key() -> Result<Secret> {
 pub(super) fn masked_key(key: &[u8]) -> String {
     let text = String::from_utf8_lossy(key);
     let count = text.chars().count();
-    if count < 8 {
+    if count < 12 {
         return "…".into();
     }
     let first: String = text.chars().take(4).collect();
@@ -141,48 +141,70 @@ fn credential_token(token: &str) -> bool {
         && distinct(token) >= 5
 }
 
-fn bare_credential(token: &str) -> bool {
-    if !credential_token(token) {
-        return false;
-    }
-    const PREFIXES: &[&str] = &[
-        "sk-",
-        "oc_sk_",
-        "gsk_",
-        "nvap-",
-        "ghp_",
-        "gho_",
-        "github_pat_",
-        "glpat-",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "xoxr-",
-        "xoxs-",
-        "npm_",
-        "pypi-",
-        "AKIA",
-        "ASIA",
-        "AIza",
-        "hf_",
-        "rk_",
-        "dop_v1_",
-    ];
-    if PREFIXES.iter().any(|prefix| token.starts_with(prefix)) {
-        return true;
-    }
-    if token.len() < 32 {
-        return false;
-    }
-    let classes = [
+const KNOWN_PREFIXES: &[&str] = &[
+    "sk-",
+    "oc_sk_",
+    "gsk_",
+    "nvap-",
+    "ghp_",
+    "gho_",
+    "github_pat_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "xoxs-",
+    "npm_",
+    "pypi-",
+    "AKIA",
+    "ASIA",
+    "AIza",
+    "hf_",
+    "rk_",
+    "dop_v1_",
+];
+
+fn known_prefix(token: &str) -> bool {
+    !is_jwt_like(token)
+        // `sk-learn...` looks like an `sk-` key but is an ordinary word.
+        && !token.starts_with("sk-learn")
+        && KNOWN_PREFIXES.iter().any(|p| token.starts_with(p))
+}
+
+/// JWT shapes (header.payload.signature) are discussion tokens, never keys.
+fn is_jwt_like(token: &str) -> bool {
+    token.starts_with("eyJ") || token.matches('.').count() >= 2
+}
+
+fn char_classes(token: &str) -> usize {
+    [
         token.bytes().any(|b| b.is_ascii_lowercase()),
         token.bytes().any(|b| b.is_ascii_uppercase()),
         token.bytes().any(|b| b.is_ascii_digit()),
+        token.bytes().any(|b| !b.is_ascii_alphanumeric()),
     ]
     .iter()
     .filter(|present| **present)
-    .count();
-    classes >= 3 && distinct(token) >= 10
+    .count()
+}
+
+fn bare_credential(token: &str) -> bool {
+    // Bare lines trigger only on known provider prefixes. A generic
+    // high-entropy blob (JWT, base64, hash) the user pasted to discuss
+    // must stay a chat message, not be sent as a Bearer token.
+    credential_token(token) && known_prefix(token)
+}
+
+fn explicit_credential(token: &str) -> bool {
+    if is_jwt_like(token) || !credential_token(token) {
+        return false;
+    }
+    // Without a known prefix, a prose word after "my key is" must look
+    // credential-like too, not just long.
+    known_prefix(token)
+        || (char_classes(token) >= 2 && distinct(token) >= 10)
+        || (char_classes(token) >= 3 && distinct(token) >= 5)
 }
 
 fn explicit_prefix(prefix: &str) -> bool {
@@ -230,19 +252,60 @@ fn explicit_prefix(prefix: &str) -> bool {
     false
 }
 
+/// Strip framing punctuation around a pasted candidate token.
+fn candidate(raw: &str) -> &str {
+    raw.trim_matches(['"', '\'', '`'])
+        .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}'])
+        .trim_matches(['"', '\'', '`'])
+}
+
+/// Find a credential anywhere in the line: a lone known-prefix token, or
+/// the token right after an anchored phrase (`my api key is ...`,
+/// `use this key ...`, `connect with ...`) wherever the phrase sits.
+/// Trailing prose after the key does not matter.
 pub(super) fn pasted_key(line: &str) -> Option<Secret> {
-    let line = line.trim();
-    if line.is_empty() || line.len() > 4096 {
+    if line.len() > 8192 {
         return None;
     }
-    let token = line.split_whitespace().last()?;
-    let prefix = line[..line.len() - token.len()].trim();
-    let credential = if prefix.is_empty() {
-        bare_credential(token)
-    } else {
-        explicit_prefix(prefix) && credential_token(token)
-    };
-    credential.then(|| Secret::new(token.as_bytes().to_vec()))
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if words.is_empty() {
+        return None;
+    }
+    if words.len() == 1 {
+        let token = candidate(words[0]);
+        return bare_credential(token).then(|| Secret::new(token.as_bytes().to_vec()));
+    }
+    for index in 1..words.len() {
+        let token = candidate(words[index]);
+        // The anchored phrase may sit anywhere; check every suffix of
+        // the words before the candidate as a possible phrase end.
+        let anchored = (0..index).any(|start| explicit_prefix(&words[start..index].join(" ")));
+        if anchored && explicit_credential(token) {
+            return Some(Secret::new(token.as_bytes().to_vec()));
+        }
+    }
+    None
+}
+
+/// Safety net: an anchored phrase anywhere plus a credential-like token
+/// after it. Such a line must be erased and never dispatched to chat,
+/// even when the token fails the stricter connect bars.
+pub(super) fn looks_like_key_line(line: &str) -> bool {
+    if line.len() > 8192 {
+        return false;
+    }
+    let words: Vec<&str> = line.split_whitespace().collect();
+    (1..words.len()).any(|index| {
+        (0..index).any(|start| explicit_prefix(&words[start..index].join(" ")))
+            && words[index..].iter().any(|raw| {
+                let token = candidate(raw);
+                token.len() >= 20
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_+.=~/".contains(&b))
+                    && distinct(token) >= 5
+            })
+    })
 }
 
 fn choices() -> Vec<(String, String)> {
@@ -426,10 +489,31 @@ impl Session {
 
     async fn finish_connect(
         &mut self,
-        mut candidate: Provider,
+        candidate: Provider,
         model: String,
         saved: bool,
     ) -> Result<()> {
+        self.finish_connect_redacted(candidate, model, saved, None)
+            .await
+    }
+
+    async fn finish_connect_redacted(
+        &mut self,
+        candidate: Provider,
+        model: String,
+        saved: bool,
+        secret: Option<&[u8]>,
+    ) -> Result<()> {
+        let redact = |text: &str| -> String {
+            match secret {
+                Some(token) if !token.is_empty() => text.replace(
+                    &String::from_utf8_lossy(token).into_owned(),
+                    &masked_key(token),
+                ),
+                _ => text.to_owned(),
+            }
+        };
+        let mut candidate = candidate;
         let mut remember = false;
         if let Some(store) = connection::store_name() {
             let question = if saved {
@@ -447,7 +531,7 @@ impl Session {
                     Ok(()) => remember = true,
                     Err(e) => eprintln!(
                         "  Could not save this connection · {}",
-                        clean(&e.to_string())
+                        clean(&redact(&e.to_string()))
                     ),
                 }
             }
@@ -460,7 +544,7 @@ impl Session {
                 Ok(()) => println!("  Saved · shell overrides still take priority."),
                 Err(e) => eprintln!(
                     "  Key saved, but could not save the model · {}",
-                    clean(&e.to_string())
+                    clean(&redact(&e.to_string()))
                 ),
             }
         } else {
@@ -481,7 +565,8 @@ impl Session {
     pub(super) async fn connect_pasted(&mut self, key: Secret) -> Result<()> {
         let masked = masked_key(&key);
         let raw = key.clone();
-        self.connect_with_key(key).await.map_err(|error| {
+        let secret = key.as_slice().to_vec();
+        self.connect_with_key(key, &secret).await.map_err(|error| {
             let mut text = format!("{error:#}");
             let token = String::from_utf8_lossy(&raw);
             if !token.is_empty() {
@@ -491,34 +576,65 @@ impl Session {
         })
     }
 
-    async fn connect_with_key(&mut self, key: Secret) -> Result<()> {
+    async fn connect_with_key(&mut self, key: Secret, secret: &[u8]) -> Result<()> {
         let masked = masked_key(&key);
         println!("  API key {masked} received · nothing sent to chat.");
-        let (base, saved) = match self.state.model.strip_prefix('@') {
-            Some(id)
-                if self
-                    .provider
-                    .pool
-                    .get(id)
-                    .is_some_and(|m| !m.spec.base.is_empty()) =>
-            {
-                let base = self.provider.pool.get(id).unwrap().spec.base.clone();
-                (base, false)
-            }
-            _ if self.provider.connected()
-                || crate::provider::config("TOTEMCLI_BASE_URL").is_some()
-                || self.journal.is_some() =>
-            {
-                (self.provider.base.clone(), false)
-            }
-            _ => server("")?,
+        // Pool alias selected: rebind that member in place. The main
+        // provider, state.model (@alias) and solo account stay untouched.
+        if let Some(id) = self.state.model.strip_prefix('@')
+            && self
+                .provider
+                .pool
+                .get(id)
+                .is_some_and(|m| !m.spec.base.is_empty())
+        {
+            self.mutable_pool()?;
+            let id = id.to_owned();
+            let base = self.provider.pool.get(&id).unwrap().spec.base.clone();
+            ensure!(
+                self.journal.is_none() || base == self.provider.base,
+                "This checkpoint is bound to its server. Start a fresh session to change endpoints."
+            );
+            let (candidate, model) = checked_api(base, false, false, Some(key)).await?;
+            let save = if connection::store_name().is_some() {
+                matches!(
+                    prompt("Save this model and key in the OS credential store? [y/N]")?
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "yes" | "y"
+                )
+            } else {
+                false
+            };
+            self.provider
+                .pool
+                .update_member(&id, candidate, model, save)?;
+            println!(
+                "  Connected {} · {} · {}",
+                self.state.model,
+                self.provider.pool.get(&id).unwrap().summary(),
+                if save { "saved" } else { "session only" }
+            );
+            return Ok(());
+        }
+        let untouched_default = self.provider.base == crate::provider::DEFAULT_BASE
+            && !self.provider.connected()
+            && crate::provider::config("TOTEMCLI_BASE_URL").is_none();
+        let (base, saved) = if self.provider.connected()
+            || crate::provider::config("TOTEMCLI_BASE_URL").is_some()
+            || (self.journal.is_some() && !untouched_default)
+        {
+            (self.provider.base.clone(), false)
+        } else {
+            server("")?
         };
         ensure!(
             self.journal.is_none() || base == self.provider.base,
             "This checkpoint is bound to its server. Start a fresh session to change endpoints."
         );
         let (candidate, model) = checked_api(base, saved, false, Some(key)).await?;
-        self.finish_connect(candidate, model, saved).await
+        self.finish_connect_redacted(candidate, model, saved, Some(secret))
+            .await
     }
 
     pub(super) fn disconnect(&mut self, arg: &str) -> Result<()> {
@@ -731,9 +847,21 @@ impl Session {
 mod tests {
     use super::{masked_key, pasted_key};
 
+    fn candidate_expected(line: &str, token: &str) -> String {
+        if line.split_whitespace().count() == 1 {
+            line.trim_matches('"').to_owned()
+        } else {
+            token.trim_matches('"').to_owned()
+        }
+    }
+
     #[test]
     fn pasted_key_phrases_and_shapes() {
-        let token = "sk-AbC123dEf456GhI789jK012";
+        let token = ["sk-", "AbC123dEf456", "GhI789jK012"].concat();
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV";
+        let base64_blob = "dGVzdC1vbmx5LWNvbm5lY3Rpb24tdGVzdC1vbmx5LWNvbm5lY3Rpb24=";
+        let true_base64 = "aGVsbG8gd29ybGQtdGhpcyBpcyBhIHRlc3QtdG9rZW4vMTIzNDU2Nzg5MA==";
+        let sk_learn = "sk-learn_is_great_for_ml_pipelines_2024";
         for line in [
             format!("my api key is {token}"),
             format!("my key is {token}"),
@@ -743,31 +871,79 @@ mod tests {
             format!("here is my openai key {token}"),
             format!("use this key: {token}"),
             format!("connect with {token}"),
+            format!("my api key is {token},"),
+            format!("my api key is {token}."),
+            format!("my api key is \"{token}\""),
+            format!("use this key {token} please connect it now"),
+            format!("please connect with {token} thanks"),
             "sk-abcdefghijklmnopqrstuvwxyz0123456789".into(),
             "oc_sk_abcdefghijklmnopqrstuvwxyz".into(),
             "gsk_abcdefghijklmnopqrstuvwxyz012345".into(),
             "nvap-AbC123dEf456GhI789jK012LmN345".into(),
             "ghp_abcdefghijklmnopqrstuvwxyz012345".into(),
             "xoxb-abcdefghijklmnopqrstuvwxyz01".into(),
-            "AbC123dEf456GhI789jK012LmN345OpQ678".into(),
+            format!("\"{token}\""),
         ] {
             let found = pasted_key(&line).unwrap_or_else(|| panic!("credential paste: {line}"));
-            let expected = line.split_whitespace().last().unwrap();
-            assert_eq!(String::from_utf8_lossy(&found).as_ref(), expected, "{line}");
+            let expected = candidate_expected(&line, &token);
+            assert_eq!(
+                String::from_utf8_lossy(&found).as_ref(),
+                expected.as_str(),
+                "{line}"
+            );
         }
+        assert_eq!(
+            String::from_utf8_lossy(
+                &pasted_key(&format!(
+                    "please use\nmy api key is {}",
+                    ["sk-", "AbC123dEf456", "GhI789jK012"].concat()
+                ))
+                .unwrap_or_else(|| panic!("multiline line 2"))
+            )
+            .as_ref(),
+            ["sk-", "AbC123dEf456", "GhI789jK012"].concat().as_str()
+        );
         for line in [
             "what does this key mean in the code?",
             "explain the api key config in this repo",
-            "api_key = os.environ['API_KEY']",
             "my api key is not working, please help",
+            "my api key is notworkingpleasehelpmeplease",
             "sk-short",
             "sk-abc123 rest of a normal sentence",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "connect with sk-short",
             "set the api key to the value from the docs",
+            "AbC123dEf456GhI789jK012LmN345OpQ678",
+            concat!("api_key=", "[REDACTED]"),
+            jwt,
+            base64_blob,
+            sk_learn,
+            &format!("my api key is {jwt}"),
+            true_base64,
         ] {
             assert!(pasted_key(line).is_none(), "{line}");
         }
-        assert_eq!(masked_key(b"sk-AbC123c123"), "sk-A…c123");
+        assert_eq!(masked_key(b"sk-AbC123c123"), "sk-A\u{2026}c123");
+        assert_eq!(masked_key(b"12345678"), "\u{2026}");
+        assert_eq!(masked_key(b"123456789012"), "1234\u{2026}9012");
+    }
+
+    #[test]
+    fn key_like_safety_net() {
+        use super::looks_like_key_line;
+        let token = ["sk-", "AbC123dEf456", "GhI789jK012"].concat();
+        assert!(looks_like_key_line(&format!("my api key is {token},")));
+        assert!(looks_like_key_line(&format!(
+            "use this key {token} please connect it now"
+        )));
+        assert!(looks_like_key_line(&format!("my api key is {token}.")));
+        assert!(looks_like_key_line(
+            "my api key is notworkingpleasehelpmeplease"
+        ));
+        assert!(!looks_like_key_line("what does this key mean in the code?"));
+        assert!(!looks_like_key_line(
+            "my api key is not working, please help"
+        ));
+        assert!(!looks_like_key_line("please connect it now"));
     }
 }
