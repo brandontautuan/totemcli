@@ -140,10 +140,10 @@ async fn wait_for<T>(service: &str, request: impl Future<Output = T>) -> T {
     }
 }
 
-// Retry policy mirrors the OpenAI/pinned SDK policy (see Pi-Bolt
-// provider-retry.ts), except 429: here it returns Limit::Usage so the
-// caller can switch backups instead of retrying the exhausted account.
-// 429 is therefore handled before retry classification and never retried.
+// Retry policy mirrors the OpenAI SDK policy, except 429: here it returns
+// Limit::Usage so the caller can switch backups instead of retrying the
+// exhausted account. 429 is therefore handled before retry classification
+// and never retried.
 fn retryable_status(status: u16, headers: &HeaderMap) -> bool {
     // Hard no-retry list wins even over `x-should-retry: true`.
     if matches!(status, 400 | 401 | 403 | 413 | 422 | 429) {
