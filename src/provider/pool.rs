@@ -493,7 +493,9 @@ impl Pool {
             } else {
                 Some(client.token()?.as_bytes())
             };
-            Self::persist(Some(&m.spec), Some(&next), key)?;
+            // persist checks the stored record against `previous`; an
+            // unsaved member has no stored record, like Pool::save.
+            Self::persist(if m.saved { Some(&m.spec) } else { None }, Some(&next), key)?;
         }
         if m.spec.model != next.model {
             m.usage.set(Usage {

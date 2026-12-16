@@ -166,15 +166,13 @@ const KNOWN_PREFIXES: &[&str] = &[
 ];
 
 fn known_prefix(token: &str) -> bool {
-    !is_jwt_like(token)
-        // `sk-learn...` looks like an `sk-` key but is an ordinary word.
-        && !token.starts_with("sk-learn")
-        && KNOWN_PREFIXES.iter().any(|p| token.starts_with(p))
+    !is_discussion_token(token) && KNOWN_PREFIXES.iter().any(|p| token.starts_with(p))
 }
 
-/// JWT shapes (header.payload.signature) are discussion tokens, never keys.
-fn is_jwt_like(token: &str) -> bool {
-    token.starts_with("eyJ") || token.matches('.').count() >= 2
+/// JWT shapes (header.payload.signature) and `sk-learn...` (an ordinary
+/// word that looks like an `sk-` key) are discussion tokens, never keys.
+fn is_discussion_token(token: &str) -> bool {
+    token.starts_with("eyJ") || token.matches('.').count() >= 2 || token.starts_with("sk-learn")
 }
 
 fn char_classes(token: &str) -> usize {
@@ -197,7 +195,7 @@ fn bare_credential(token: &str) -> bool {
 }
 
 fn explicit_credential(token: &str) -> bool {
-    if is_jwt_like(token) || !credential_token(token) {
+    if is_discussion_token(token) || !credential_token(token) {
         return false;
     }
     // Without a known prefix, a prose word after "my key is" must look
@@ -300,6 +298,7 @@ pub(super) fn looks_like_key_line(line: &str) -> bool {
             && words[index..].iter().any(|raw| {
                 let token = candidate(raw);
                 token.len() >= 20
+                    && !token.starts_with("sk-learn")
                     && token
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"-_+.=~/".contains(&b))
@@ -537,6 +536,13 @@ impl Session {
             }
         }
         self.provider.adopt(candidate);
+        // A fresh untouched session's journal is bound to DEFAULT_BASE by
+        // construction; rebind it to the adopted base (no-op when equal).
+        // Pool/router/profiles are unchanged by adopt, so scope only moves
+        // with the base.
+        if let Some(journal) = &mut self.journal {
+            journal.rebind(&self.provider, &self.root, &self.profiles)?;
+        }
         self.reset_account(model);
         if remember {
             let scope = journal::preference_scope(&self.provider, &self.profiles)?;
@@ -628,8 +634,11 @@ impl Session {
         } else {
             server("")?
         };
+        // Fresh untouched session: the journal was created at open bound to
+        // DEFAULT_BASE before any provider existed, so the picker may choose
+        // a different base; finish_connect rebinds the journal after adopt.
         ensure!(
-            self.journal.is_none() || base == self.provider.base,
+            untouched_default || self.journal.is_none() || base == self.provider.base,
             "This checkpoint is bound to its server. Start a fresh session to change endpoints."
         );
         let (candidate, model) = checked_api(base, saved, false, Some(key)).await?;
@@ -923,6 +932,11 @@ mod tests {
         ] {
             assert!(pasted_key(line).is_none(), "{line}");
         }
+        // Explicit phrase + `sk-learn`-prefixed word: discussion token,
+        // never a Bearer, even though it meets the entropy fallback.
+        let sk_learn_explicit = format!("sk-{}_is_great_for_ml_pipelines_2024", "learn");
+        assert!(pasted_key(&format!("my api key is {sk_learn_explicit}")).is_none());
+        assert!(pasted_key(&format!("use this key {sk_learn_explicit} please")).is_none());
         assert_eq!(masked_key(b"sk-AbC123c123"), "sk-A\u{2026}c123");
         assert_eq!(masked_key(b"12345678"), "\u{2026}");
         assert_eq!(masked_key(b"123456789012"), "1234\u{2026}9012");
@@ -945,5 +959,11 @@ mod tests {
             "my api key is not working, please help"
         ));
         assert!(!looks_like_key_line("please connect it now"));
+        // Same guard in the safety net: the token goes to chat, not erased
+        // as a key attempt.
+        let sk_learn_explicit = format!("sk-{}_is_great_for_ml_pipelines_2024", "learn");
+        assert!(!looks_like_key_line(&format!(
+            "my api key is {sk_learn_explicit}"
+        )));
     }
 }

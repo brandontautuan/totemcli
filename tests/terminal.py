@@ -4501,6 +4501,43 @@ else:
         self.quit(master, proc)
 
 
+    def test_pasted_key_named_session_picker_rebinds_journal(self):
+        # M3: fresh NAMED session with no env base. The journal is created
+        # at open bound to DEFAULT_BASE; the picker-chosen base must still
+        # connect (GET /v1/models) and the journal must rebind to it, so a
+        # later --resume at that base reopens instead of failing binding.
+        self.env.update(HOME=str(self.root.parent), PATH=str(self.root.parent))
+        base = self.env.pop("TOTEMCODE_BASE_URL") + "/"
+        self.env.pop("TOTEMCLI_BASE_URL", None)
+        self.server.api_checks = []
+        master, proc, prompt = self.interactive("--session", "pickername")
+        prompt()
+        os.write(master, b"my api key is test-only-connection\r")
+        def until(marker, send=b""):
+            if send:
+                os.write(master, send)
+            buf = b""
+            end = time.monotonic() + 4
+            while marker.encode() not in buf:
+                self.assertTrue(select.select([master], [], [], max(0, end - time.monotonic()))[0], buf[-300:])
+                buf += os.read(master, 8192)
+            tail = buf.rsplit(b"\x1b[2K", 1)[-1]
+            self.assertNotIn(b"test-only-connection", tail)
+            return buf
+        until("Provider")
+        until("API root including", b"5\r")
+        until("Model number", (base + "\r").encode())
+        self.assertNotIn("test-only-connection", str(self.server.calls))
+        self.finish_connection(master, prompt, b"1\r")
+        self.assertEqual(self.server.api_checks[0], ("/v1/models", True))
+        self.quit(master, proc)
+        journal = (self.root.parent / ".totemcode" / "pickername.json").read_text()
+        self.assertNotIn("test-only-connection", journal)
+        self.env["TOTEMCODE_BASE_URL"] = base.rstrip("/")
+        master, proc, prompt = self.interactive("--resume", "pickername")
+        prompt()
+        self.quit(master, proc)
+
     def test_pasted_key_variants_connect_and_never_journal(self):
         # B1 shapes via the provider picker (fresh session, no env base):
         # comma / trailing prose / period / multiline bracketed paste.
@@ -4560,6 +4597,22 @@ else:
             buf += os.read(master, 8192)
         self.assertNotIn("sk-testonlyconnection0123456789", str(self.server.calls))
         self.finish_connection(master, prompt, b"1\r")
+        self.quit(master, proc)
+
+    def test_explicit_phrase_sk_learn_token_goes_to_chat(self):
+        # Explicit phrase + sk-learn-prefixed word: reaches chat, no Bearer,
+        # no /v1/models connect attempt.
+        self.env.update(HOME=str(self.root.parent))
+        master, proc, prompt = self.interactive("--session", "discussexplicit")
+        prompt()
+        token = "sk-learn_is_great_for_ml_pipelines_2024"
+        self.server.calls.clear()
+        self.server.api_checks = []
+        self.assertIn("ok \u2713", prompt(f"my api key is {token}"))
+        self.assertTrue(self.server.calls)
+        self.assertIn(token, str(self.server.calls))
+        self.assertFalse([c for c in self.server.api_checks if c[0] == "/v1/models"])
+        self.assertTrue(all(not ok for _, ok in self.server.api_checks))
         self.quit(master, proc)
 
     def test_bare_discussion_tokens_go_to_chat(self):
@@ -4655,6 +4708,51 @@ else:
             self.finish_connection(master, prompt, b"1\r")
             self.quit(master, proc)
         self.env["NO_COLOR"] = "1"
+
+    def test_pool_paste_save_on_unsaved_member_switches_key(self):
+        # B3-save: paste + y on a previously UNSAVED member must persist
+        # with no stored previous record, switch the member auth to the
+        # new key, and print no profile-changed error.
+        self.env.update(HOME=str(self.root.parent), PATH=str(self.root.parent))
+        if sys.platform == "darwin":
+            path = self.root.parent / "Library" / "Keychains" / "login.keychain"
+            path.parent.mkdir(parents=True, mode=0o700)
+            def security(*args):
+                return subprocess.check_output(["/usr/bin/security", *args], env=self.env, timeout=5)
+            security("create-keychain", "-p", "", str(path))
+            self.addCleanup(security, "delete-keychain", str(path))
+            default = security("default-keychain", "-d", "user").decode().strip().strip('"')
+            self.assertEqual(Path(default).resolve().parent, path.parent.resolve())
+        endpoint = self.worker("poolsave")
+        endpoint.key = "fixture-poolsave-oldtoken1"
+        master, proc, prompt = self.interactive(columns=99)
+        prompt()
+        self.add_worker(master, prompt, endpoint, "fast")
+        self.assertIn("reply from poolsave", prompt("@fast hello"))
+        prompt("/model @fast")
+        self.assertIn("@fast", prompt("/status"))
+        endpoint.key = "fixture-poolsave-newtoken2"
+        endpoint.calls.clear()
+        endpoint.auth.clear()
+        os.write(master, b"my api key is fixture-poolsave-newtoken2\r")
+        buf = b""
+        end = time.monotonic() + 4
+        while b"Model number" not in buf:
+            self.assertTrue(select.select([master], [], [], max(0, end - time.monotonic()))[0], buf[-300:])
+            buf += os.read(master, 8192)
+        out = self.finish_connection(master, prompt, b"1\r", remember=True)
+        self.assertNotIn("changed in another terminal", out)
+        self.assertNotIn("Could not save", out)
+        self.assertIn("reply from poolsave", prompt("@fast hello"))
+        self.assertTrue(endpoint.auth)
+        self.assertTrue(all(endpoint.auth))
+        self.assertIn("@fast", prompt("/status"))
+        if sys.platform == "darwin":
+            saved = (self.root.parent / ".totemcode" / "model-pool").read_text()
+            self.assertIn("fast", saved)
+            self.assertNotIn("fixture-poolsave-newtoken2", saved)
+            self.assertNotIn("fixture-poolsave-oldtoken1", saved)
+        self.quit(master, proc)
 
     def test_pool_alias_paste_updates_member_in_place(self):
         endpoint = self.worker("poolpaste")
