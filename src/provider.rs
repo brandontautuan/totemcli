@@ -3,10 +3,16 @@ pub mod connection;
 pub mod pool;
 mod tunnel;
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::{Client, Response, Url};
+use reqwest::{Client, Response, Url, header::HeaderMap};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{borrow::Cow, env, io::IsTerminal, sync::LazyLock, time::Duration};
+use std::{
+    borrow::Cow,
+    env,
+    io::IsTerminal,
+    sync::LazyLock,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 pub use tunnel::serve;
 
 pub const DEFAULT_BASE: &str = "http://127.0.0.1:11434/v1";
@@ -53,6 +59,8 @@ impl Output {
 }
 const LIMIT: usize = 2_000_000;
 const WAIT_NOTICE: Duration = Duration::from_secs(12);
+const MAX_RETRIES: u32 = 2;
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 pub fn visible(c: char) -> bool {
     matches!(c, '\n' | '\t')
@@ -132,6 +140,134 @@ async fn wait_for<T>(service: &str, request: impl Future<Output = T>) -> T {
     }
 }
 
+// Retry policy mirrors the OpenAI/pinned SDK policy (see Pi-Bolt
+// provider-retry.ts), except 429: here it returns Limit::Usage so the
+// caller can switch backups instead of retrying the exhausted account.
+// 429 is therefore handled before retry classification and never retried.
+fn retryable_status(status: u16, headers: &HeaderMap) -> bool {
+    // Hard no-retry list wins even over `x-should-retry: true`.
+    if matches!(status, 400 | 401 | 403 | 413 | 422 | 429) {
+        return false;
+    }
+    match header_text(headers, "x-should-retry").as_deref() {
+        Some("true") => return true,
+        Some("false") => return false,
+        _ => {}
+    }
+    matches!(status, 408 | 409) || status >= 500
+}
+
+fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .map(|value| value.to_owned())
+}
+
+fn retry_delay(headers: &HeaderMap, retry_index: u32) -> Option<Duration> {
+    if let Some(ms) = header_text(headers, "retry-after-ms")
+        && let Ok(value) = ms.parse::<f64>()
+        && value.is_finite()
+    {
+        return server_delay(Duration::from_millis(value.max(0.0) as u64));
+    }
+    if let Some(after) = header_text(headers, "retry-after") {
+        if let Ok(seconds) = after.parse::<f64>() {
+            if seconds.is_finite() {
+                return server_delay(Duration::from_millis((seconds * 1000.0).max(0.0) as u64));
+            }
+        } else if let Some(delay) = http_date_delay(&after) {
+            return server_delay(delay);
+        }
+    }
+    // 0.5s * 2^n capped at 60s (retries are few, so the cap only binds
+    // for large n), with up to 25% jitter removed, like the SDKs.
+    let base_ms = (500u64 << retry_index.min(7)).min(60_000);
+    let mut nonce = [0u8; 2];
+    let jitter = if getrandom::fill(&mut nonce).is_ok() {
+        u16::from_ne_bytes(nonce) as u64 % 131 + 1 // 1..=131 -> factor 0.75..=1.0 in 1/512 steps
+    } else {
+        131
+    };
+    Some(Duration::from_millis(base_ms * (512 - 128 + jitter) / 512))
+}
+
+fn server_delay(delay: Duration) -> Option<Duration> {
+    (delay <= MAX_RETRY_DELAY).then_some(delay)
+}
+
+fn http_date_delay(text: &str) -> Option<Duration> {
+    const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    // Accept RFC 7231 IMF-fixdate only: "Sun, 06 Nov 1994 08:49:37 GMT".
+    let (weekday, rest) = text.split_once(", ")?;
+    if !WEEKDAYS.contains(&weekday) {
+        return None;
+    }
+    let mut fields = rest.split_whitespace();
+    let day: u32 = fields.next()?.parse().ok()?;
+    let month_name = fields.next()?;
+    let month = MONTHS.iter().position(|m| *m == month_name)? as u32 + 1;
+    let year: i64 = fields.next()?.parse().ok()?;
+    let time = fields.next()?;
+    if fields.next()? != "GMT" || fields.next().is_some() {
+        return None;
+    }
+    let mut hms = time.split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let minute: i64 = hms.next()?.parse().ok()?;
+    let second: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some()
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..60).contains(&second)
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    let epoch = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+    Some(Duration::from_secs((epoch - now).max(0) as u64))
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = ((month + 9) % 12) as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+// Interruptible like the outer turn waits: Ctrl+C (or SIGTERM/SIGHUP via
+// the caller) cancels the sleep instead of a fresh request being sent.
+async fn retry_sleep(delay: Duration) -> Result<()> {
+    tokio::select! {
+        biased;
+        _ = tokio::signal::ctrl_c() => bail!("Interrupted locally. Remote execution may continue."),
+        _ = tokio::time::sleep(delay) => Ok(()),
+    }
+}
+
+async fn retry_wait(service: &str, delay: Duration, attempt: u32) -> Result<()> {
+    if !reply::active() {
+        eprintln!(
+            "  {service} unavailable · retrying in {:.1}s (attempt {} of {}) · Ctrl+C to stop",
+            delay.as_secs_f64(),
+            attempt + 1,
+            MAX_RETRIES + 1
+        );
+    }
+    retry_sleep(delay).await
+}
+
 impl Provider {
     pub fn new() -> Result<Self> {
         ensure!(
@@ -192,92 +328,122 @@ impl Provider {
             .http
             .as_ref()
             .map_err(|err| anyhow::anyhow!("HTTP client unavailable: {err}"))?;
-        let mut req = match body {
-            Some(data) => http
-                .post(url)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(data),
-            None => http.get(url),
-        };
-        if key == "TOTEMCLI_API_KEY" && self.connected() {
-            ensure!(
-                url.strip_prefix(&self.base)
-                    .is_some_and(|path| matches!(path, "/models" | "/chat/completions" | "/key")),
-                "Unexpected API destination"
-            );
-            if self.base == "https://api.anthropic.com/v1" && url.ends_with("/models") {
-                let mut key = reqwest::header::HeaderValue::from_str(self.token()?)?;
-                key.set_sensitive(true);
-                req = req
-                    .header("anthropic-version", "2023-06-01")
-                    .header("x-api-key", key);
-            } else {
-                req = req.bearer_auth(self.token()?);
-            }
-        } else if !self.keyless
-            && let Some(token) = config(key)
-            && !token.is_empty()
-        {
-            ensure!(
-                key != "TOTEMCLI_API_KEY" || config("TOTEMCLI_BASE_URL").is_some(),
-                "Set TOTEMCLI_BASE_URL explicitly before sending an API key"
-            );
-            req = req.bearer_auth(token);
-        }
         let service = if key == "TOTEMCLI_ROUTER_KEY" {
             "router"
         } else {
             "model server"
         };
-        let response = wait_for(service, req.send()).await.with_context(|| {
-            format!("Could not reach the {service}. Check /status and the server connection.")
-        })?;
-        if matches!(response.status().as_u16(), 401 | 403) {
-            if self.connected() && key == "TOTEMCLI_API_KEY" {
-                bail!("Access denied by the model server. Check your API key with /connect.");
-            }
-            bail!("Access denied by the {service}. Check {key} in your environment.");
-        }
-        if response.status().as_u16() == 429 {
-            if key == "TOTEMCLI_API_KEY" {
-                return Err(Limit::Usage.into());
-            }
-            bail!("The {service} is rate limited. Wait before retrying.");
-        }
-        if (self.connected() || self.keyless)
-            && key == "TOTEMCLI_API_KEY"
-            && url.ends_with("/models")
-            && matches!(response.status().as_u16(), 404 | 405)
-        {
-            bail!(connection::NoCatalog);
-        }
-        if !response.status().is_success() {
-            let status = response.status();
-            let mut error = response;
-            let bytes = tokio::time::timeout(Duration::from_secs(1), async {
-                let mut bytes = Vec::new();
-                while let Ok(Some(chunk)) = error.chunk().await {
-                    bytes.extend_from_slice(&chunk[..chunk.len().min(8192 - bytes.len())]);
-                    if bytes.len() == 8192 {
-                        break;
-                    }
+        // Retries happen only before a response arrives, so no response
+        // bytes or stream tokens have been emitted yet. The body and auth
+        // are rebuilt per attempt (a sent reqwest body cannot be resent).
+        for attempt in 0..=MAX_RETRIES {
+            let mut req = match &body {
+                Some(data) => http
+                    .post(url)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(data.clone()),
+                None => http.get(url),
+            };
+            if key == "TOTEMCLI_API_KEY" && self.connected() {
+                ensure!(
+                    url.strip_prefix(&self.base).is_some_and(|path| matches!(
+                        path,
+                        "/models" | "/chat/completions" | "/key"
+                    )),
+                    "Unexpected API destination"
+                );
+                if self.base == "https://api.anthropic.com/v1" && url.ends_with("/models") {
+                    let mut key = reqwest::header::HeaderValue::from_str(self.token()?)?;
+                    key.set_sensitive(true);
+                    req = req
+                        .header("anthropic-version", "2023-06-01")
+                        .header("x-api-key", key);
+                } else {
+                    req = req.bearer_auth(self.token()?);
                 }
-                bytes
-            })
-            .await
-            .unwrap_or_default();
-            if key == "TOTEMCLI_API_KEY"
-                && matches!(status.as_u16(), 400 | 413 | 422)
-                && let Ok(detail) = serde_json::from_slice::<Value>(&bytes)
-                && let Some(limit) = reported_limit(&detail["error"])
+            } else if !self.keyless
+                && let Some(token) = config(key)
+                && !token.is_empty()
             {
-                return Err(limit.into());
+                ensure!(
+                    key != "TOTEMCLI_API_KEY" || config("TOTEMCLI_BASE_URL").is_some(),
+                    "Set TOTEMCLI_BASE_URL explicitly before sending an API key"
+                );
+                req = req.bearer_auth(token);
             }
-            let hint = crate::native::diagnostic(&bytes)
-                .unwrap_or("Check the service address, model ID and provider status.");
-            bail!("{service} returned HTTP {status}. {hint}");
+            let response = match wait_for(service, req.send()).await {
+                Ok(response) => response,
+                Err(_error) if attempt < MAX_RETRIES => {
+                    let delay = retry_delay(&HeaderMap::new(), attempt)
+                        .unwrap_or(Duration::from_millis(500));
+                    retry_wait(service, delay, attempt).await?;
+                    continue;
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("Could not reach the {service}. Check /status and the server connection.")
+                    });
+                }
+            };
+            let status_code = response.status().as_u16();
+            let headers = response.headers().clone();
+            if matches!(status_code, 401 | 403) {
+                if self.connected() && key == "TOTEMCLI_API_KEY" {
+                    bail!("Access denied by the model server. Check your API key with /connect.");
+                }
+                bail!("Access denied by the {service}. Check {key} in your environment.");
+            }
+            if status_code == 429 {
+                if key == "TOTEMCLI_API_KEY" {
+                    return Err(Limit::Usage.into());
+                }
+                bail!("The {service} is rate limited. Wait before retrying.");
+            }
+            if (self.connected() || self.keyless)
+                && key == "TOTEMCLI_API_KEY"
+                && url.ends_with("/models")
+                && matches!(status_code, 404 | 405)
+            {
+                bail!(connection::NoCatalog);
+            }
+            if !response.status().is_success()
+                && attempt < MAX_RETRIES
+                && retryable_status(status_code, &headers)
+                && let Some(delay) = retry_delay(&headers, attempt)
+            {
+                drop(response);
+                retry_wait(service, delay, attempt).await?;
+                continue;
+            }
+            if !response.status().is_success() {
+                let status = response.status();
+                let mut error = response;
+                let bytes = tokio::time::timeout(Duration::from_secs(1), async {
+                    let mut bytes = Vec::new();
+                    while let Ok(Some(chunk)) = error.chunk().await {
+                        bytes.extend_from_slice(&chunk[..chunk.len().min(8192 - bytes.len())]);
+                        if bytes.len() == 8192 {
+                            break;
+                        }
+                    }
+                    bytes
+                })
+                .await
+                .unwrap_or_default();
+                if key == "TOTEMCLI_API_KEY"
+                    && matches!(status.as_u16(), 400 | 413 | 422)
+                    && let Ok(detail) = serde_json::from_slice::<Value>(&bytes)
+                    && let Some(limit) = reported_limit(&detail["error"])
+                {
+                    return Err(limit.into());
+                }
+                let hint = crate::native::diagnostic(&bytes)
+                    .unwrap_or("Check the service address, model ID and provider status.");
+                bail!("{service} returned HTTP {status}. {hint}");
+            }
+            return Ok(response);
         }
-        Ok(response)
+        unreachable!("retry loop returns on the final attempt")
     }
 
     pub async fn models(&self) -> Result<Vec<String>> {
@@ -826,5 +992,45 @@ mod tests {
             assert!(stream_line(line.as_bytes(), &mut text).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn retry_policy_honours_status_and_x_should_retry() {
+        let empty = HeaderMap::new();
+        for status in [408, 409, 500, 502, 503, 504, 599] {
+            assert!(retryable_status(status, &empty), "{status}");
+        }
+        for status in [400, 401, 403, 404, 413, 422, 429] {
+            assert!(!retryable_status(status, &empty), "{status}");
+        }
+        let mut no = HeaderMap::new();
+        no.insert("x-should-retry", "false".parse().unwrap());
+        assert!(!retryable_status(503, &no));
+        let mut yes = HeaderMap::new();
+        yes.insert("x-should-retry", "true".parse().unwrap());
+        assert!(retryable_status(500, &yes));
+        assert!(!retryable_status(429, &yes));
+        assert!(!retryable_status(401, &yes));
+    }
+
+    #[test]
+    fn retry_delay_prefers_server_headers_and_caps_them() {
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after-ms", "250".parse().unwrap());
+        assert_eq!(retry_delay(&headers, 0), Some(Duration::from_millis(250)));
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", "2".parse().unwrap());
+        assert_eq!(retry_delay(&headers, 0), Some(Duration::from_secs(2)));
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", "3600".parse().unwrap());
+        assert_eq!(retry_delay(&headers, 0), None);
+        assert_eq!(days_from_civil(1970, 1, 1), Some(0));
+        assert_eq!(days_from_civil(1994, 11, 6), Some(9075));
+        let delay = http_date_delay("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
+        assert!(delay <= Duration::from_secs(1));
+        let backoff = retry_delay(&HeaderMap::new(), 0).unwrap();
+        assert!((375..=500).contains(&backoff.as_millis()));
+        let backoff = retry_delay(&HeaderMap::new(), 1).unwrap();
+        assert!((750..=1000).contains(&backoff.as_millis()));
     }
 }
