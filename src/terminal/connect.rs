@@ -169,10 +169,18 @@ fn known_prefix(token: &str) -> bool {
     !is_discussion_token(token) && KNOWN_PREFIXES.iter().any(|p| token.starts_with(p))
 }
 
+/// `sk-learn...` is an ordinary word whose casing can vary; compare
+/// case-insensitively so `sk-Learn...` is not mistaken for an `sk-` key.
+fn is_sk_learn(token: &str) -> bool {
+    token
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sk-learn"))
+}
+
 /// JWT shapes (header.payload.signature) and `sk-learn...` (an ordinary
 /// word that looks like an `sk-` key) are discussion tokens, never keys.
 fn is_discussion_token(token: &str) -> bool {
-    token.starts_with("eyJ") || token.matches('.').count() >= 2 || token.starts_with("sk-learn")
+    token.starts_with("eyJ") || token.matches('.').count() >= 2 || is_sk_learn(token)
 }
 
 fn char_classes(token: &str) -> usize {
@@ -298,7 +306,7 @@ pub(super) fn looks_like_key_line(line: &str) -> bool {
             && words[index..].iter().any(|raw| {
                 let token = candidate(raw);
                 token.len() >= 20
-                    && !token.starts_with("sk-learn")
+                    && !is_sk_learn(token)
                     && token
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"-_+.=~/".contains(&b))
@@ -937,6 +945,12 @@ mod tests {
         let sk_learn_explicit = format!("sk-{}_is_great_for_ml_pipelines_2024", "learn");
         assert!(pasted_key(&format!("my api key is {sk_learn_explicit}")).is_none());
         assert!(pasted_key(&format!("use this key {sk_learn_explicit} please")).is_none());
+        // Case variants are the same ordinary word, not an `sk-` key.
+        let sk_learn_cased = format!("sk-{}_is_great_for_ml_pipelines_2024", "Learn");
+        assert!(pasted_key(&format!("my api key is {sk_learn_cased}")).is_none());
+        assert!(pasted_key(&format!("use this key {sk_learn_cased} please")).is_none());
+        let sk_learn_upper = format!("SK-{}_is_great_for_ml_pipelines_2024", "LEARN");
+        assert!(pasted_key(&format!("my api key is {sk_learn_upper}")).is_none());
         assert_eq!(masked_key(b"sk-AbC123c123"), "sk-A\u{2026}c123");
         assert_eq!(masked_key(b"12345678"), "\u{2026}");
         assert_eq!(masked_key(b"123456789012"), "1234\u{2026}9012");
@@ -964,6 +978,10 @@ mod tests {
         let sk_learn_explicit = format!("sk-{}_is_great_for_ml_pipelines_2024", "learn");
         assert!(!looks_like_key_line(&format!(
             "my api key is {sk_learn_explicit}"
+        )));
+        let sk_learn_cased = format!("sk-{}_is_great_for_ml_pipelines_2024", "Learn");
+        assert!(!looks_like_key_line(&format!(
+            "my api key is {sk_learn_cased}"
         )));
     }
 }
