@@ -93,6 +93,8 @@ class Endpoint(BaseHTTPRequestHandler):
                     pass
                 return
             self.send_response(int(mode))
+            for name, value in getattr(self.server, "transient_headers", {}).items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(json.dumps({"error": {"message": "try again"}}).encode())
             return
@@ -270,14 +272,14 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
             TOTEMCODE_AGENTS=str(profiles),
         )
 
-    def run_cli(self, *args, success=True):
+    def run_cli(self, *args, success=True, timeout=5):
         proc = subprocess.run(
             [CLI, *args],
             cwd=self.root,
             env=self.env,
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=timeout,
         )
         self.assertEqual(proc.returncode == 0, success, proc.stderr)
         return proc.stdout
@@ -1997,6 +1999,31 @@ time.sleep(12)
         self.server.transient_failures = [503, 503, 503]
         self.run_cli("retry always failing", success=False)
         self.assertEqual(len(self.server.calls), 3)
+
+    def test_provider_honours_retry_after_and_should_retry_headers(self):
+        # retry-after: 1 is honoured (waited, then retried to success).
+        self.server.calls.clear()
+        self.server.transient_failures = [503]
+        self.server.transient_headers = {"Retry-After": "1"}
+        started = time.monotonic()
+        self.assertIn(
+            "ok ✓", self.run_cli("retry after server delay", timeout=10)
+        )
+        self.assertGreaterEqual(time.monotonic() - started, 1.0)
+        self.assertEqual(len(self.server.calls), 2)
+        del self.server.transient_headers
+        # x-should-retry: false suppresses the retry entirely.
+        self.server.calls.clear()
+        self.server.transient_failures = [503]
+        self.server.transient_headers = {"x-should-retry": "false"}
+        self.run_cli("retry suppressed by server", success=False)
+        self.assertEqual(len(self.server.calls), 1)
+        del self.server.transient_headers
+        # 409 Conflict is retryable like 408/5xx.
+        self.server.calls.clear()
+        self.server.transient_failures = [409]
+        self.assertIn("ok ✓", self.run_cli("retry conflict"))
+        self.assertEqual(len(self.server.calls), 2)
 
     def test_provider_does_not_retry_rate_limit(self):
         self.server.limits = {"personal": (429, "rate_limit_exceeded")}

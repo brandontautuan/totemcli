@@ -150,8 +150,8 @@ fn retryable_status(status: u16, headers: &HeaderMap) -> bool {
         return false;
     }
     match header_text(headers, "x-should-retry").as_deref() {
-        Some("true") => return true,
-        Some("false") => return false,
+        Some(value) if value.eq_ignore_ascii_case("true") => return true,
+        Some(value) if value.eq_ignore_ascii_case("false") => return false,
         _ => {}
     }
     matches!(status, 408 | 409) || status >= 500
@@ -170,15 +170,17 @@ fn retry_delay(headers: &HeaderMap, retry_index: u32) -> Option<Duration> {
         && let Ok(value) = ms.parse::<f64>()
         && value.is_finite()
     {
-        return server_delay(Duration::from_millis(value.max(0.0) as u64));
+        return Some(server_delay(Duration::from_millis(value.max(0.0) as u64)));
     }
     if let Some(after) = header_text(headers, "retry-after") {
         if let Ok(seconds) = after.parse::<f64>() {
             if seconds.is_finite() {
-                return server_delay(Duration::from_millis((seconds * 1000.0).max(0.0) as u64));
+                return Some(server_delay(Duration::from_millis(
+                    (seconds * 1000.0).max(0.0) as u64,
+                )));
             }
         } else if let Some(delay) = http_date_delay(&after) {
-            return server_delay(delay);
+            return Some(server_delay(delay));
         }
     }
     // 0.5s * 2^n capped at 60s (retries are few, so the cap only binds
@@ -186,15 +188,17 @@ fn retry_delay(headers: &HeaderMap, retry_index: u32) -> Option<Duration> {
     let base_ms = (500u64 << retry_index.min(7)).min(60_000);
     let mut nonce = [0u8; 2];
     let jitter = if getrandom::fill(&mut nonce).is_ok() {
-        u16::from_ne_bytes(nonce) as u64 % 131 + 1 // 1..=131 -> factor 0.75..=1.0 in 1/512 steps
+        u16::from_ne_bytes(nonce) as u64 % 128 + 1 // 1..=128 -> factor 385/512..=1.0, never over base
     } else {
-        131
+        128
     };
     Some(Duration::from_millis(base_ms * (512 - 128 + jitter) / 512))
 }
 
-fn server_delay(delay: Duration) -> Option<Duration> {
-    (delay <= MAX_RETRY_DELAY).then_some(delay)
+// Server-requested waits are clamped to the same 60s cap as backoff, so a
+// server asking for an hour still gets one bounded retry.
+fn server_delay(delay: Duration) -> Duration {
+    delay.min(MAX_RETRY_DELAY)
 }
 
 fn http_date_delay(text: &str) -> Option<Duration> {
@@ -234,7 +238,24 @@ fn http_date_delay(text: &str) -> Option<Duration> {
 }
 
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    // Bound the year so hostile Retry-After dates cannot overflow the
+    // arithmetic below, and reject days past the (leap-aware) month length.
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_len = match month {
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day == 0 || day > month_len {
         return None;
     }
     let y = if month <= 2 { year - 1 } else { year };
@@ -246,8 +267,10 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
-// Interruptible like the outer turn waits: Ctrl+C (or SIGTERM/SIGHUP via
-// the caller) cancels the sleep instead of a fresh request being sent.
+// Ctrl+C cancels the sleep instead of a fresh request being sent. Callers
+// of request() wrapped in main's interruptible() also get SIGTERM/SIGHUP
+// there; other callers (tunnel serve, /models) rely on the default
+// process termination for those signals.
 async fn retry_sleep(delay: Duration) -> Result<()> {
     tokio::select! {
         biased;
@@ -257,7 +280,7 @@ async fn retry_sleep(delay: Duration) -> Result<()> {
 }
 
 async fn retry_wait(service: &str, delay: Duration, attempt: u32) -> Result<()> {
-    if !reply::active() {
+    if std::io::stderr().is_terminal() && !reply::active() {
         eprintln!(
             "  {service} unavailable · retrying in {:.1}s (attempt {} of {}) · Ctrl+C to stop",
             delay.as_secs_f64(),
@@ -1006,6 +1029,12 @@ mod tests {
         let mut no = HeaderMap::new();
         no.insert("x-should-retry", "false".parse().unwrap());
         assert!(!retryable_status(503, &no));
+        let mut no = HeaderMap::new();
+        no.insert("x-should-retry", "FALSE".parse().unwrap());
+        assert!(!retryable_status(503, &no));
+        let mut yes = HeaderMap::new();
+        yes.insert("x-should-retry", "True".parse().unwrap());
+        assert!(retryable_status(500, &yes));
         let mut yes = HeaderMap::new();
         yes.insert("x-should-retry", "true".parse().unwrap());
         assert!(retryable_status(500, &yes));
@@ -1023,9 +1052,21 @@ mod tests {
         assert_eq!(retry_delay(&headers, 0), Some(Duration::from_secs(2)));
         let mut headers = HeaderMap::new();
         headers.insert("retry-after", "3600".parse().unwrap());
-        assert_eq!(retry_delay(&headers, 0), None);
+        assert_eq!(retry_delay(&headers, 0), Some(Duration::from_secs(60)));
         assert_eq!(days_from_civil(1970, 1, 1), Some(0));
         assert_eq!(days_from_civil(1994, 11, 6), Some(9075));
+        assert_eq!(days_from_civil(2024, 2, 29), Some(19_782)); // leap day ok
+        assert_eq!(days_from_civil(2023, 2, 29), None); // not a leap year
+        assert_eq!(days_from_civil(1994, 2, 31), None); // past month length
+        assert_eq!(days_from_civil(99_999_999_999_999_999, 11, 6), None); // hostile year
+        assert_eq!(http_date_delay("Sun, 06 Nov 99999999999999999 GMT"), None);
+        assert_eq!(http_date_delay("Tue, 31 Feb 2024 08:49:37 GMT"), None);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "retry-after",
+            "Sun, 06 Nov 99999999999999999 GMT".parse().unwrap(),
+        );
+        assert!(retry_delay(&headers, 0).is_some()); // hostile date -> exponential fallback
         let delay = http_date_delay("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
         assert!(delay <= Duration::from_secs(1));
         let backoff = retry_delay(&HeaderMap::new(), 0).unwrap();
