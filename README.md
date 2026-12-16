@@ -106,6 +106,8 @@ For a single proposal, try `/edit fix the add function, ask me first`. TotemCLI 
 4. Pick a model by number or enter its exact chat model ID. Type `/filter` with a search term in place of `filter` to narrow a long list. Confirm the model even if the server lists just one. A server without a catalog can accept an ID directly.
 5. Type `y` to save the key in macOS Keychain or Linux Secret Service (with `/usr/bin/secret-tool`) and use that model by default. Press Enter to use it for this session. Without an OS store, the connection lasts for this session.
 
+Pasting a key at the chat prompt also works: type a line like `my api key is …` (or paste a bare credential-shaped key on its own). TotemCLI detects it locally, erases the line, shows only a masked form such as `sk-a…c123`, and connects that key instead of sending it to the model or saving it in chat history or checkpoints. The hidden prompt above remains the preferred path.
+
 Setup checks the provider’s catalog. OpenRouter also gets a key check. No inference runs until you send a task. Some servers expose public catalogs, and some listed models cannot answer chat requests. A successful list alone does not confirm inference access. API usage may incur charges.
 
 The private settings directory stores saved server URLs and preferences. Keys stay in memory or the OS store, separate from the router and local CLI processes. TotemCLI retrieves a saved key on first use. On startup, explicit shell settings take priority. Scripts continue to use their own configuration. Use `/connect` to switch to another saved server. Use `/disconnect` to drop the current connection and remove its saved key if it was persistent. Revocation is managed by the provider.

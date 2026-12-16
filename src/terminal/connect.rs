@@ -110,6 +110,141 @@ fn read_key() -> Result<Secret> {
     bail!("Use TOTEMCLI_BASE_URL and TOTEMCLI_API_KEY on this platform.")
 }
 
+pub(super) fn masked_key(key: &[u8]) -> String {
+    let text = String::from_utf8_lossy(key);
+    let count = text.chars().count();
+    if count < 8 {
+        return "…".into();
+    }
+    let first: String = text.chars().take(4).collect();
+    let last: String = text.chars().skip(count - 4).collect();
+    format!("{first}…{last}")
+}
+
+fn distinct(token: &str) -> usize {
+    let mut seen = [false; 128];
+    let mut count = 0;
+    for byte in token.bytes() {
+        if byte < 128 && !seen[byte as usize] {
+            seen[byte as usize] = true;
+            count += 1;
+        }
+    }
+    count
+}
+
+fn credential_token(token: &str) -> bool {
+    (20..=4096).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_+.=~/".contains(&b))
+        && distinct(token) >= 5
+}
+
+fn bare_credential(token: &str) -> bool {
+    if !credential_token(token) {
+        return false;
+    }
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "oc_sk_",
+        "gsk_",
+        "nvap-",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "npm_",
+        "pypi-",
+        "AKIA",
+        "ASIA",
+        "AIza",
+        "hf_",
+        "rk_",
+        "dop_v1_",
+    ];
+    if PREFIXES.iter().any(|prefix| token.starts_with(prefix)) {
+        return true;
+    }
+    if token.len() < 32 {
+        return false;
+    }
+    let classes = [
+        token.bytes().any(|b| b.is_ascii_lowercase()),
+        token.bytes().any(|b| b.is_ascii_uppercase()),
+        token.bytes().any(|b| b.is_ascii_digit()),
+    ]
+    .iter()
+    .filter(|present| **present)
+    .count();
+    classes >= 3 && distinct(token) >= 10
+}
+
+fn explicit_prefix(prefix: &str) -> bool {
+    let prefix = prefix
+        .trim_end_matches(['=', ':', ' '])
+        .to_ascii_lowercase();
+    let mut words: Vec<&str> = prefix.split_whitespace().collect();
+    if words.last() == Some(&"=") {
+        words.pop();
+    }
+    let word = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if matches!(words.as_slice(), ["connect", "with"]) {
+        return true;
+    }
+    if matches!(
+        words.as_slice(),
+        ["use", "this", "key"] | ["use", "this", "api", "key"]
+    ) {
+        return true;
+    }
+    let here_rest: Option<&[&str]> = match words.as_slice() {
+        ["here's", rest @ ..] | ["heres", rest @ ..] => Some(rest),
+        ["here", "is", rest @ ..] => Some(rest),
+        _ => None,
+    };
+    if let Some(rest) = here_rest {
+        let key_only = matches!(rest, ["key"] | ["my", "key"])
+            || matches!(rest, ["my", middle, "key"] if word(middle));
+        if key_only {
+            return true;
+        }
+    }
+    if words.first() == Some(&"my") && matches!(words.as_slice(), [.., "key", "is"]) {
+        let middle = &words[1..words.len() - 2];
+        return middle.len() <= 3 && middle.iter().all(|w| word(w));
+    }
+    if words.first() == Some(&"set") && matches!(words.as_slice(), [.., "key", "to"]) {
+        let middle = &words[1..words.len() - 2];
+        return middle.len() <= 2 && middle.iter().all(|w| word(w));
+    }
+    if words.first() == Some(&"set") && matches!(words.as_slice(), [.., "key"]) {
+        let middle = &words[1..words.len() - 1];
+        return middle.len() <= 2 && middle.iter().all(|w| word(w));
+    }
+    false
+}
+
+pub(super) fn pasted_key(line: &str) -> Option<Secret> {
+    let line = line.trim();
+    if line.is_empty() || line.len() > 4096 {
+        return None;
+    }
+    let token = line.split_whitespace().last()?;
+    let prefix = line[..line.len() - token.len()].trim();
+    let credential = if prefix.is_empty() {
+        bare_credential(token)
+    } else {
+        explicit_prefix(prefix) && credential_token(token)
+    };
+    credential.then(|| Secret::new(token.as_bytes().to_vec()))
+}
+
 fn choices() -> Vec<(String, String)> {
     let mut choices = PROVIDERS
         .iter()
@@ -210,13 +345,22 @@ fn choose_model(models: &[String]) -> Result<String> {
     }
 }
 
-async fn checked_api(base: String, saved: bool, pool: bool) -> Result<(Provider, String)> {
+async fn checked_api(
+    base: String,
+    saved: bool,
+    pool: bool,
+    entered: Option<Secret>,
+) -> Result<(Provider, String)> {
     println!("  {base}  ·  Ctrl+C to cancel");
     let loopback = pool && crate::provider::pool::local(&base);
     if loopback {
         println!("  Local server · press Enter at the hidden prompt for no key.");
     }
-    let key = if saved { None } else { Some(read_key()?) };
+    let key = match entered {
+        Some(key) => Some(key),
+        None if saved => None,
+        None => Some(read_key()?),
+    };
     let candidate = if loopback && key.as_ref().is_some_and(|v| v.is_empty()) {
         Provider::local(&base)?
     } else {
@@ -276,7 +420,16 @@ impl Session {
             self.journal.is_none() || base == self.provider.base,
             "This checkpoint is bound to its server. Start a fresh session to change endpoints."
         );
-        let (mut candidate, model) = checked_api(base, saved, false).await?;
+        let (candidate, model) = checked_api(base, saved, false, None).await?;
+        self.finish_connect(candidate, model, saved).await
+    }
+
+    async fn finish_connect(
+        &mut self,
+        mut candidate: Provider,
+        model: String,
+        saved: bool,
+    ) -> Result<()> {
         let mut remember = false;
         if let Some(store) = connection::store_name() {
             let question = if saved {
@@ -323,6 +476,49 @@ impl Session {
             );
         }
         Ok(())
+    }
+
+    pub(super) async fn connect_pasted(&mut self, key: Secret) -> Result<()> {
+        let masked = masked_key(&key);
+        let raw = key.clone();
+        self.connect_with_key(key).await.map_err(|error| {
+            let mut text = format!("{error:#}");
+            let token = String::from_utf8_lossy(&raw);
+            if !token.is_empty() {
+                text = text.replace(token.as_ref(), &masked);
+            }
+            anyhow::anyhow!(text)
+        })
+    }
+
+    async fn connect_with_key(&mut self, key: Secret) -> Result<()> {
+        let masked = masked_key(&key);
+        println!("  API key {masked} received · nothing sent to chat.");
+        let (base, saved) = match self.state.model.strip_prefix('@') {
+            Some(id)
+                if self
+                    .provider
+                    .pool
+                    .get(id)
+                    .is_some_and(|m| !m.spec.base.is_empty()) =>
+            {
+                let base = self.provider.pool.get(id).unwrap().spec.base.clone();
+                (base, false)
+            }
+            _ if self.provider.connected()
+                || crate::provider::config("TOTEMCLI_BASE_URL").is_some()
+                || self.journal.is_some() =>
+            {
+                (self.provider.base.clone(), false)
+            }
+            _ => server("")?,
+        };
+        ensure!(
+            self.journal.is_none() || base == self.provider.base,
+            "This checkpoint is bound to its server. Start a fresh session to change endpoints."
+        );
+        let (candidate, model) = checked_api(base, saved, false, Some(key)).await?;
+        self.finish_connect(candidate, model, saved).await
     }
 
     pub(super) fn disconnect(&mut self, arg: &str) -> Result<()> {
@@ -429,7 +625,7 @@ impl Session {
                 )
             } else {
                 let (base, saved) = server(service)?;
-                let (client, model) = checked_api(base.clone(), saved, true).await?;
+                let (client, model) = checked_api(base.clone(), saved, true, None).await?;
                 let spec = Spec::new(id, base, model, client.keyless);
                 (client, spec)
             };
@@ -528,5 +724,50 @@ impl Session {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{masked_key, pasted_key};
+
+    #[test]
+    fn pasted_key_phrases_and_shapes() {
+        let token = "sk-AbC123dEf456GhI789jK012";
+        for line in [
+            format!("my api key is {token}"),
+            format!("my key is {token}"),
+            format!("set the api key to {token}"),
+            format!("set api key = {token}"),
+            format!("here's my key: {token}"),
+            format!("here is my openai key {token}"),
+            format!("use this key: {token}"),
+            format!("connect with {token}"),
+            "sk-abcdefghijklmnopqrstuvwxyz0123456789".into(),
+            "oc_sk_abcdefghijklmnopqrstuvwxyz".into(),
+            "gsk_abcdefghijklmnopqrstuvwxyz012345".into(),
+            "nvap-AbC123dEf456GhI789jK012LmN345".into(),
+            "ghp_abcdefghijklmnopqrstuvwxyz012345".into(),
+            "xoxb-abcdefghijklmnopqrstuvwxyz01".into(),
+            "AbC123dEf456GhI789jK012LmN345OpQ678".into(),
+        ] {
+            let found = pasted_key(&line).unwrap_or_else(|| panic!("credential paste: {line}"));
+            let expected = line.split_whitespace().last().unwrap();
+            assert_eq!(String::from_utf8_lossy(&found).as_ref(), expected, "{line}");
+        }
+        for line in [
+            "what does this key mean in the code?",
+            "explain the api key config in this repo",
+            "api_key = os.environ['API_KEY']",
+            "my api key is not working, please help",
+            "sk-short",
+            "sk-abc123 rest of a normal sentence",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "connect with sk-short",
+            "set the api key to the value from the docs",
+        ] {
+            assert!(pasted_key(line).is_none(), "{line}");
+        }
+        assert_eq!(masked_key(b"sk-AbC123c123"), "sk-A…c123");
     }
 }

@@ -56,7 +56,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
 
   /help            Show all commands and keyboard shortcuts
   /mcp             Connect tools from Codex or Claude Code
-  /connect         Add an API key · /connect PROVIDER @NAME pools it
+  /connect         Add an API key · /connect PROVIDER @NAME pools it · or paste a key at the prompt
   /summon TASK     Start parallel agents for one task
   /tools [FILTER]  Browse tools on the connected MCP server
   /pool            Add and manage models for automatic routing

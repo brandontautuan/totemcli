@@ -1159,6 +1159,35 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
             }
         }
         let line = raw.trim();
+        if attachments.is_empty()
+            && !from_menu
+            && let Some(key) = connect::pasted_key(line)
+        {
+            if decorated {
+                use unicode_width::UnicodeWidthStr;
+                let rows = 2 + (4 + raw.width()) / totemcli::columns().max(1);
+                print!("\x1b[{rows}A\r\x1b[J");
+            } else {
+                print!("\r\x1b[2K");
+            }
+            let outcome = tokio::select! {
+                biased;
+                _=tokio::signal::ctrl_c()=>Err(anyhow::anyhow!("Connection cancelled.")),
+                outcome=session.connect_pasted(key)=>outcome,
+            };
+            match outcome {
+                Ok(()) => {
+                    editor.helper_mut().unwrap().agents = agent_hints(&session);
+                    session.choices.clear();
+                    session.mcp = None;
+                    desktop = crate::computer::Desktop::default();
+                    editor.clear_history()?;
+                    session.checkpoint("idle")?;
+                }
+                Err(e) => eprintln!("  ! {}", clean(&format!("{e:#}"))),
+            }
+            continue;
+        }
         let (action, arg) = split(line);
         if decorated
             && attachments.is_empty()

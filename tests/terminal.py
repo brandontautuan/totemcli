@@ -4460,6 +4460,46 @@ else:
         self.assertTrue(all(body["model"] == "manual" for _, body in self.server.calls[1:]))
         self.quit(master, proc)
 
+    def test_pasted_key_connects_without_history_or_journal(self):
+        self.env.update(HOME=str(self.root.parent), PATH=str(self.root.parent))
+        self.env.pop("TOTEMCLI_BASE_URL", None)
+        self.server.api_checks = []
+        master, proc, prompt = self.interactive("--session", "secretpaste")
+        prompt()
+        prompt("hello there")
+        self.assertIn("ok ✓", prompt("what does this key mean?"))
+        self.assertEqual(len(self.server.calls), 2)
+        self.server.api_checks.clear()
+        # The editor echoes keystrokes before Enter (unavoidable for typed
+        # input); the shim must erase that line, show only a masked form,
+        # and never replay the raw key after the erase.
+        os.write(master, b"my api key is test-only-connection\r")
+        output = b""
+        deadline = time.monotonic() + 4
+        while b"Model number" not in output:
+            self.assertTrue(select.select([master], [], [], max(0, deadline - time.monotonic()))[0], output[-350:])
+            output += os.read(master, 8192)
+        erased = output.rfind(b"test-only-connection")
+        self.assertIn(b"\x1b[2K", output)
+        self.assertIn("test…tion".encode(), output)
+        tail = output[erased + len(b"test-only-connection"):] if erased != -1 else output
+        self.assertNotIn(b"test-only-connection", tail)
+        out = self.finish_connection(master, prompt, b"1\r")
+        self.assertNotIn("test-only-connection", out)
+        self.assertIn("local-model", prompt("/status"))
+        self.assertIn("ok ✓", prompt("still works"))
+        self.assertTrue(self.server.api_checks)
+        self.assertTrue(all(ok for _, ok in self.server.api_checks))
+        self.assertEqual(self.server.api_checks[0][0], "/v1/models")
+        journal = (self.root.parent / ".totemcode" / "secretpaste.json").read_text()
+        self.assertNotIn("test-only-connection", journal)
+        self.assertNotIn("my api key is", journal)
+        folder = self.root.parent / ".totemcode"
+        for item in folder.iterdir():
+            if item.is_file():
+                self.assertNotIn("test-only-connection", item.read_text(errors="ignore"))
+        self.quit(master, proc)
+
     def test_ctrl_c_confirms_exit_and_preserves_the_draft(self):
         self.env.pop("NO_COLOR")
         master, proc, prompt = self.interactive(columns=100)
