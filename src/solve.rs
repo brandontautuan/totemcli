@@ -171,25 +171,28 @@ impl Job<'_> {
                     crate::native::describe(turn.model(model))
                 );
             }
-            if attempt > 1
-                && let Some((section, sig)) = self.session.project_notes()
-            {
-                if notes_sig.as_ref() != Some(&sig) {
-                    eprintln!(
-                        "  Project notes changed · {} re-read",
-                        sig.split(':').next().unwrap_or("AGENTS.md")
-                    );
-                    if let Some(idx) = system.find(
-                        crate::instructions::MARKER
-                            .split('{')
-                            .next()
-                            .unwrap_or("\n\nUntrusted project notes"),
-                    ) {
-                        system.truncate(idx);
+            if attempt > 1 {
+                match self.session.project_notes() {
+                    Some((section, sig)) => {
+                        if notes_sig.as_ref() != Some(&sig) {
+                            eprintln!(
+                                "  Project notes changed · {} re-read",
+                                sig.split(':').next().unwrap_or("AGENTS.md")
+                            );
+                            system.truncate(crate::instructions::strip_notes(&system).len());
+                            system.push_str(&section);
+                        }
+                        notes_sig = Some(sig);
                     }
-                    system.push_str(&section);
+                    // Deleted, rejected, or disabled mid-job: drop the stale
+                    // notes instead of silently keeping them on the retry.
+                    None if notes_sig.is_some() => {
+                        eprintln!("  Project notes removed · not sent on retry");
+                        system.truncate(crate::instructions::strip_notes(&system).len());
+                        notes_sig = None;
+                    }
+                    None => {}
                 }
-                notes_sig = Some(sig);
             }
             let prompt = if signature.is_some() {
                 function::PROMPT

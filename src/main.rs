@@ -168,13 +168,7 @@ impl Session {
                     loaded.name,
                     Sha256::digest(loaded.text.as_bytes())
                 );
-                let section = format!(
-                    "{}{}
-{}",
-                    instructions::MARKER.replace("{name}", &loaded.name),
-                    loaded.text,
-                    ""
-                );
+                let section = instructions::section(&loaded);
                 Some((section, sig))
             }
             Some(Err(_)) => {
@@ -653,7 +647,7 @@ impl Session {
                 println!("  {}", self.instructions_status());
                 if self.instructions_on {
                     println!(
-                        "  Repo text is untrusted data · sent only to the selected worker this session."
+                        "  Repo text is untrusted data · stays with the selected worker, never forwarded to a backup."
                     );
                 }
             }
@@ -1820,7 +1814,10 @@ fn main() -> Result<()> {
         jobs: Default::default(),
         auto_review: false,
         discussion: None,
-        instructions_on: instructions_flag || instructions::env_enabled(),
+        // Env must not silently enable notes on --resume, where the
+        // --instructions flag is explicitly forbidden.
+        instructions_on: instructions_flag
+            || (!named.as_ref().is_some_and(|(_, resume)| *resume) && instructions::env_enabled()),
         plan: None,
         choices: Vec::new(),
     };

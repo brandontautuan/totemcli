@@ -419,8 +419,15 @@ impl Turn {
         validate: impl Fn() -> Result<()>,
     ) -> Result<String> {
         // Keep private profile instructions on the selected worker. A backup
-        // starts as Solo, including on the second repair attempt.
+        // starts as Solo, including on the second repair attempt. Project
+        // notes likewise never leave the selected worker: a reused Turn
+        // already switched to a backup strips them before dispatch.
         if let Some(next) = &self.next {
+            if next != primary
+                && let Value::String(sys) = &mut messages[0]["content"]
+            {
+                *sys = crate::instructions::strip_notes(sys).to_owned();
+            }
             session.jobs.switch_handoff(session, next);
         }
         let mut plain = None;
@@ -491,17 +498,13 @@ impl Turn {
         // Preserve the current task, selected files, pending diff and checks.
         // Never forward the conversation transcript or invoke a summarizer.
         if destination != primary {
+            // `plain` was captured after any project notes were appended,
+            // so strip the notes section from it too (always-strip).
             if let Some(original) = plain {
-                messages[0]["content"] = original;
-            } else if let Value::String(sys) = &mut messages[0]["content"]
-                && let Some(idx) = sys.find(
-                    crate::instructions::MARKER
-                        .split('{')
-                        .next()
-                        .unwrap_or("\n\nUntrusted project notes"),
-                )
-            {
-                sys.truncate(idx);
+                let kept = crate::instructions::strip_notes(original.as_str().unwrap());
+                messages[0]["content"] = Value::String(kept.to_owned());
+            } else if let Value::String(sys) = &mut messages[0]["content"] {
+                *sys = crate::instructions::strip_notes(sys).to_owned();
             }
             if let Some(request) = data.as_object_mut() {
                 request.remove("discussion_file");
