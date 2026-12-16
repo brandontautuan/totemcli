@@ -493,6 +493,15 @@ impl Turn {
         if destination != primary {
             if let Some(original) = plain {
                 messages[0]["content"] = original;
+            } else if let Value::String(sys) = &mut messages[0]["content"]
+                && let Some(idx) = sys.find(
+                    crate::instructions::MARKER
+                        .split('{')
+                        .next()
+                        .unwrap_or("\n\nUntrusted project notes"),
+                )
+            {
+                sys.truncate(idx);
             }
             if let Some(request) = data.as_object_mut() {
                 request.remove("discussion_file");

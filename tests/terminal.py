@@ -655,6 +655,66 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
                         os.kill(pid, 0)
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def _agents_repo(self, body="Always use tabs in this project.", name="AGENTS.md"):
+        (self.root / name).write_text(body)
+        for args_git in (["init", "-q"], ["config", "user.email", "t@example.com"],
+                         ["config", "user.name", "t"], ["add", "--", name]):
+            subprocess.run(["git", *args_git], cwd=self.root, env=self.env, check=True)
+
+    def _system_text(self):
+        return self.server.calls[-1][1]["messages"][0]["content"]
+
+    def test_project_notes_off_by_default(self):
+        self._agents_repo()
+        self.run_cli("--file", "add.rs", "--edit", "say hi")
+        self.assertNotIn("Always use tabs", str(self.server.calls[-1]))
+
+    def test_project_notes_flag_enables(self):
+        self._agents_repo()
+        self.run_cli("--instructions", "--file", "add.rs", "--edit", "say hi")
+        self.assertIn("Always use tabs", self._system_text())
+        self.assertIn("Untrusted project notes", self._system_text())
+
+    def test_project_notes_env_enables(self):
+        self._agents_repo()
+        self.env["TOTEMCLI_INSTRUCTIONS"] = "1"
+        self.run_cli("--file", "add.rs", "--edit", "say hi")
+        self.assertIn("Always use tabs", self._system_text())
+
+    def test_project_notes_interactive_toggle_and_status(self):
+        self._agents_repo()
+        master, proc, prompt = self.interactive()
+        prompt()
+        self.assertIn("Project notes · off", prompt("/status"))
+        self.assertIn("Project notes · on · AGENTS.md", prompt("/instructions on"))
+        prompt("explain addition")
+        self.assertIn("Always use tabs", self._system_text())
+        prompt("/instructions off")
+        prompt("explain subtraction")
+        self.assertNotIn("Always use tabs", self._system_text())
+        self.quit(master, proc)
+
+    def test_project_notes_oversized_skipped(self):
+        self._agents_repo("x" * (17 * 1024))
+        self.run_cli("--instructions", "--file", "add.rs", "--edit", "say hi")
+        self.assertNotIn("x" * 100, self._system_text())
+
+    def test_project_notes_symlink_rejected(self):
+        target = self.root / "notes.md"
+        target.write_text("Always use tabs in this project.")
+        (self.root / "AGENTS.md").symlink_to(target)
+        for args_git in (["init", "-q"], ["config", "user.email", "t@example.com"],
+                         ["config", "user.name", "t"], ["add", "--", "AGENTS.md", "notes.md"]):
+            subprocess.run(["git", *args_git], cwd=self.root, env=self.env, check=True)
+        self.run_cli("--instructions", "--file", "add.rs", "--edit", "say hi")
+        self.assertNotIn("Always use tabs", self._system_text())
+
+    def test_project_notes_untracked_skipped(self):
+        (self.root / "AGENTS.md").write_text("Always use tabs in this project.")
+        subprocess.run(["git", "init", "-q"], cwd=self.root, env=self.env, check=True)
+        self.run_cli("--instructions", "--file", "add.rs", "--edit", "say hi")
+        self.assertNotIn("Always use tabs", self._system_text())
+
     def test_check_setup_and_diagnostics_stay_local(self):
         source = self.root / "maths.py"
         source.write_text("def add(left,right): return left - right\n")

@@ -440,6 +440,12 @@ Notes live in private, unencrypted files under `~/.totemcode/memory`, outside th
 
 The first short coding request, such as “Build an inventory editor”, can become a saved goal even after a greeting. Subsequent tasks leave it in place until you change it with `/goal`. Ordinary chat transcripts, code attachments, test output and assistant replies are excluded. Keep secrets out of notes. A local filter excludes common credential patterns and multiline text, but it cannot recognize every secret. Remembered text can be sent with later requests. For a full transcript and pending patch recovery, start a named session.
 
+### Project instruction files (opt-in)
+
+TotemCLI can include one repo-root instruction file in model prompts: `AGENTS.override.md`, then `AGENTS.md`, then `CLAUDE.md` (including the `.MD` case variants). Only the first file found is used. It is **off by default**; enable it for a session with `--instructions`, interactively with `/instructions on`, or with `TOTEMCLI_INSTRUCTIONS=1`. `/status` shows whether project notes are loaded and from which path, and `/instructions off` stops sending them.
+
+Trust model: repo text is untrusted data, whoever wrote it. The file must be owned by you, not group/world-writable, not a symlink, tracked by Git when the directory is a Git checkout, and at most 16 KiB; anything else is skipped. When enabled, its text is appended to the system prompt as a clearly labelled untrusted project-notes section, separate from your private profile `instructions`, and it never overrides them. It is re-read each turn, so edits take effect on the next request. Project notes are **not** forwarded to a backup model during an automatic usage-limit handoff unless you enabled them in that session, and they are never written to checkpoints or project memory.
+
 ### Named checkpoints
 
 ```sh
