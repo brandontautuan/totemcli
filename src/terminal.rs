@@ -611,6 +611,7 @@ impl Session {
             self.state.settings.window.name()
         );
         println!("  {}", self.memory_status());
+        println!("  {}", self.instructions_status());
         if self.auto_review {
             println!("  Auto review · this session");
         }
@@ -1434,6 +1435,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
                 | "/replace"
                 | "/forget"
                 | "/fallback"
+                | "/instructions"
                 | "/team"
                 | "/race"
                 | "/clear"

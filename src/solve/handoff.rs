@@ -122,6 +122,8 @@ impl Session {
         let mut turn = Turn::new(pinned.is_none(), "", None);
         let job = Job {
             session: self,
+            notes: None,
+            notes_sig: None,
             task,
             files,
             tests,

@@ -2,6 +2,7 @@ mod computer;
 mod continuity;
 mod doctor;
 mod images;
+mod instructions;
 use continuity::{Turn, Window};
 mod jobs;
 mod journal;
@@ -51,6 +52,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   --aws            Connect to the private router on the first explicit route
   --fallback-solo  On explicit router abstention, use the selected model
   --goal TEXT      Pin a requirement for this session's workers
+  --instructions   Include AGENTS.md/CLAUDE.md project notes (off by default)
   --session NAME   Create a private checkpoint for this run
   --resume NAME    Reopen a session. Add --diff to print a saved proposal
   --sessions       List saved sessions, newest first (read-only)
@@ -121,6 +123,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /discard         Drop the proposal
   /clear chat      Clear chat only, retaining notes, files and pending edits
   /clear           Reset chat, attachments, checks and team to solo
+  /instructions [on|off]  Toggle project notes from AGENTS.md/CLAUDE.md
   /status          Show the active model, provider and file
   /update          Show release status and how to update this installation
   /quit            Exit · Ctrl+C twice at the prompt · Esc twice to clear the draft
@@ -148,10 +151,51 @@ struct Session {
     jobs: std::rc::Rc<jobs::Jobs>,
     auto_review: bool,
     discussion: Option<(String, String)>,
+    instructions_on: bool,
     plan: Option<workspace::plan::Plan>,
 }
 
 impl Session {
+    /// Re-read the project instruction file for this turn (off by default).
+    /// Returns the labelled untrusted section to append to a system prompt,
+    /// or None when disabled, absent, or rejected. The signature is the
+    /// file name plus text hash, so a change between turns is picked up.
+    fn project_notes(&self) -> Option<(String, String)> {
+        if !self.instructions_on {
+            return None;
+        }
+        match instructions::load(&self.root) {
+            Some(Ok(loaded)) => {
+                use sha2::{Digest, Sha256};
+                let sig = format!(
+                    "{}:{:x}",
+                    loaded.name,
+                    Sha256::digest(loaded.text.as_bytes())
+                );
+                let section = instructions::section(&loaded);
+                Some((section, sig))
+            }
+            Some(Err(_)) => {
+                eprintln!(
+                    "  Project notes skipped · AGENTS.md/CLAUDE.md rejected (unsafe or oversized)"
+                );
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn instructions_status(&self) -> String {
+        if !self.instructions_on {
+            return "Project notes · off · /instructions on to enable".to_owned();
+        }
+        match instructions::load(&self.root) {
+            Some(Ok(loaded)) => format!("Project notes · on · {}", loaded.rel),
+            Some(Err(_)) => "Project notes · on · rejected file skipped".to_owned(),
+            None => "Project notes · on · no AGENTS.md/CLAUDE.md found".to_owned(),
+        }
+    }
+
     fn focus(&self) -> Option<&str> {
         self.discussion
             .as_ref()
@@ -596,6 +640,19 @@ impl Session {
                     );
                 } else {
                     println!("  Stop on abstention.");
+                }
+            }
+            "/instructions" => {
+                match arg {
+                    "" | "on" => self.instructions_on = true,
+                    "off" => self.instructions_on = false,
+                    _ => bail!("Use /instructions on or /instructions off."),
+                }
+                println!("  {}", self.instructions_status());
+                if self.instructions_on {
+                    println!(
+                        "  Repo text is untrusted data · stays with the selected worker, never forwarded to a backup."
+                    );
                 }
             }
             "/memory" if !arg.is_empty() => self.memory_command(arg)?,
@@ -1220,6 +1277,9 @@ impl Session {
         } else {
             Output::Text
         };
+        if let Some((section, _sig)) = self.project_notes() {
+            system.push_str(&section);
+        }
         let mut messages = vec![json!({"role":"system","content":system})];
         if conversational {
             messages.extend_from_slice(&self.state.history);
@@ -1605,6 +1665,7 @@ fn main() -> Result<()> {
     let mut fix = false;
     let mut goal = String::new();
     let mut fallback = false;
+    let mut instructions_flag = false;
     let mut check = false;
     let mut route = false;
     let mut named = None;
@@ -1657,6 +1718,7 @@ fn main() -> Result<()> {
                 );
             }
             "--fallback-solo" => fallback = true,
+            "--instructions" => instructions_flag = true,
             "--check" => check = true,
             "--route" => route = true,
             "--aws" => aws = true,
@@ -1781,6 +1843,7 @@ fn main() -> Result<()> {
                 && window.is_none()
                 && goal.is_empty()
                 && !fallback
+                && !instructions_flag
                 && team.is_none()
                 && file.is_none()
                 && test.is_none()
@@ -1829,6 +1892,10 @@ fn main() -> Result<()> {
         jobs: Default::default(),
         auto_review: false,
         discussion: None,
+        // Env must not silently enable notes on --resume, where the
+        // --instructions flag is explicitly forbidden.
+        instructions_on: instructions_flag
+            || (!named.as_ref().is_some_and(|(_, resume)| *resume) && instructions::env_enabled()),
         plan: None,
         choices: Vec::new(),
     };
