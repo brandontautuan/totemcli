@@ -164,21 +164,8 @@ impl Journal {
         } else {
             profiles
         };
-        let scope = |provider: &Provider| -> Result<String> {
-            let mut binding = serde_json::to_vec(&(
-                1,
-                root,
-                &provider.base,
-                &provider.router,
-                profiles,
-                profiles
-                    .iter()
-                    .map(|a| (&a.model, &a.instructions))
-                    .collect::<Vec<_>>(),
-            ))?;
-            bind_pool(provider, &mut binding, false)?;
-            Ok(format!("{:x}", Sha256::digest(binding)))
-        };
+        let scope =
+            |provider: &Provider| -> Result<String> { binding_scope(provider, root, profiles) };
         // An explicit --model session may have deliberately bypassed a saved API.
         // Try its original binding first. Never send data to a different endpoint.
         let mut binding = scope(provider)?;
@@ -269,6 +256,20 @@ impl Journal {
                 state,
             },
         )
+    }
+
+    /// Fresh-session connect: the checkpoint was bound at open to the
+    /// default base before a provider existed. Recompute the binding for
+    /// the adopted provider (same scope inputs Journal::open uses) so the
+    /// next save and a later resume agree; a no-op when already bound.
+    pub fn rebind(&mut self, provider: &Provider, root: &Path, profiles: &[Agent]) -> Result<()> {
+        let profiles: &[Agent] = if profiles.first().is_some_and(|a| a.model.is_empty()) {
+            &[]
+        } else {
+            profiles
+        };
+        self.binding = binding_scope(provider, root, profiles)?;
+        Ok(())
     }
 }
 
@@ -694,6 +695,22 @@ fn preference_endpoint(base: &str, model: &str) -> String {
     // Prevent a previous client interpreting a newly supported CLI as an HTTP model.
     let prefix = if model.starts_with("cli:") { "v2-" } else { "" };
     format!("{prefix}{:x}", Sha256::digest(base))
+}
+
+fn binding_scope(provider: &Provider, root: &Path, profiles: &[Agent]) -> Result<String> {
+    let mut binding = serde_json::to_vec(&(
+        1,
+        root,
+        &provider.base,
+        &provider.router,
+        profiles,
+        profiles
+            .iter()
+            .map(|a| (&a.model, &a.instructions))
+            .collect::<Vec<_>>(),
+    ))?;
+    bind_pool(provider, &mut binding, false)?;
+    Ok(format!("{:x}", Sha256::digest(binding)))
 }
 
 fn bind_pool(provider: &Provider, data: &mut Vec<u8>, saved_only: bool) -> Result<()> {
