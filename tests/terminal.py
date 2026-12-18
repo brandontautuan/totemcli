@@ -10,6 +10,8 @@ import re
 import select
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -75,6 +77,27 @@ class Endpoint(BaseHTTPRequestHandler):
             self.send_response(status)
             self.end_headers()
             self.wfile.write(json.dumps({"error": {"code": code}}).encode())
+            return
+        if hasattr(self.server, "transient_failures") and self.server.transient_failures:
+            mode = self.server.transient_failures.pop(0)
+            if mode == "reset":
+                # Abruptly close with unread request bytes outstanding so
+                # the client sees a connection reset, not a clean EOF.
+                self.close_connection = True
+                try:
+                    self.connection.setsockopt(
+                        socket.SOL_SOCKET,
+                        socket.SO_LINGER,
+                        struct.pack("ii", 1, 0),
+                    )
+                except OSError:
+                    pass
+                return
+            self.send_response(int(mode))
+            for name, value in getattr(self.server, "transient_headers", {}).items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(json.dumps({"error": {"message": "try again"}}).encode())
             return
         if hasattr(self.server, "change_file"):
             self.server.change_file.write_text("# changed by the user\n")
@@ -250,14 +273,14 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
             TOTEMCODE_AGENTS=str(profiles),
         )
 
-    def run_cli(self, *args, success=True):
+    def run_cli(self, *args, success=True, timeout=5):
         proc = subprocess.run(
             [CLI, *args],
             cwd=self.root,
             env=self.env,
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=timeout,
         )
         self.assertEqual(proc.returncode == 0, success, proc.stderr)
         return proc.stdout
@@ -2155,8 +2178,13 @@ time.sleep(12)
         self.run_cli("--fallback-solo", "@auto stop", success=False)
         self.server.reject = 503
         self.run_cli("--fallback-solo", "@auto stop", success=False)
+        # The router 503 is retried (see /v1/route below) but never falls
+        # back to a chat completion on a router error.
         self.assertEqual(
             [path for path, _ in self.server.calls].count("/v1/chat/completions"), 1
+        )
+        self.assertEqual(
+            [path for path, _ in self.server.calls].count("/v1/route"), 6
         )
 
     def test_memory_handoff_and_replacement_after_resume(self):
@@ -2249,6 +2277,49 @@ time.sleep(12)
         self.assertEqual(self.server.calls[-1][1]["model"], "spare")
         self.quit(master, proc)
 
+    def test_provider_retries_transient_http_and_connection_failures(self):
+        for mode, note in [(503, "503"), ("reset", "connection reset")]:
+            with self.subTest(mode=note):
+                self.server.calls.clear()
+                self.server.transient_failures = [mode]
+                self.assertIn("ok ✓", self.run_cli("retry transient"))
+                self.assertEqual(len(self.server.calls), 2)
+        # A persistent 503 exhausts the retries (2 retries, 3 attempts).
+        self.server.calls.clear()
+        self.server.transient_failures = [503, 503, 503]
+        self.run_cli("retry always failing", success=False)
+        self.assertEqual(len(self.server.calls), 3)
+
+    def test_provider_honours_retry_after_and_should_retry_headers(self):
+        # retry-after: 1 is honoured (waited, then retried to success).
+        self.server.calls.clear()
+        self.server.transient_failures = [503]
+        self.server.transient_headers = {"Retry-After": "1"}
+        started = time.monotonic()
+        self.assertIn(
+            "ok ✓", self.run_cli("retry after server delay", timeout=10)
+        )
+        self.assertGreaterEqual(time.monotonic() - started, 1.0)
+        self.assertEqual(len(self.server.calls), 2)
+        del self.server.transient_headers
+        # x-should-retry: false suppresses the retry entirely.
+        self.server.calls.clear()
+        self.server.transient_failures = [503]
+        self.server.transient_headers = {"x-should-retry": "false"}
+        self.run_cli("retry suppressed by server", success=False)
+        self.assertEqual(len(self.server.calls), 1)
+        del self.server.transient_headers
+        # 409 Conflict is retryable like 408/5xx.
+        self.server.calls.clear()
+        self.server.transient_failures = [409]
+        self.assertIn("ok ✓", self.run_cli("retry conflict"))
+        self.assertEqual(len(self.server.calls), 2)
+
+    def test_provider_does_not_retry_rate_limit(self):
+        self.server.limits = {"personal": (429, "rate_limit_exceeded")}
+        self.run_cli("rate limited", success=False)
+        self.assertEqual(len(self.server.calls), 1)
+
     def test_no_handoff_on_auth_pin_partial_or_ambiguous_failure(self):
         for model, status in [("personal", 401), ("personal", 503), ("coder", 429)]:
             self.server.limits = {model: (status, "rate_limit_exceeded")}
@@ -2261,14 +2332,15 @@ time.sleep(12)
         self.run_cli(
             "--model", "incomplete", "--backup", "spare", "answer", success=False
         )
-        self.assertEqual(len(self.server.calls), 4)
+        # 401 and 429 fail at once; the persistent 503 is retried twice.
+        self.assertEqual(len(self.server.calls), 6)
         self.assertNotIn("spare", str(self.server.calls))
         self.server.limits = {
             "personal": (400, "context_length_exceeded"),
             "spare": (429, "usage_limit_reached"),
         }
         self.run_cli("--backup", "spare", "answer", success=False)
-        self.assertEqual(len(self.server.calls), 6)
+        self.assertEqual(len(self.server.calls), 8)
         self.assertEqual(self.server.calls[-1][1]["model"], "spare")
 
     def test_import_lists_packages_and_untracked_dependencies(self):
@@ -2765,7 +2837,13 @@ time.sleep(12)
             out = self.run_cli(*flags, "fix addition", success=False)
             self.assertEqual("", out)
             self.assertEqual(code.read_text(), original)
-            self.assertEqual(len(self.server.calls), 2)
+            # Each race starts both workers. `fail` (503) retries, but the
+            # race may cancel its backoff after the winner fails checks.
+            if losing_model == "stall":
+                self.assertEqual(len(self.server.calls), 2)
+            else:
+                self.assertGreaterEqual(len(self.server.calls), 3)
+                self.assertLessEqual(len(self.server.calls), 4)
             self.assertTrue(self.server.waiting.is_set())
             self.assertFalse(self.server.release.is_set())
             self.run_cli(*flags, "--team", "two,one", "bad", success=False)
