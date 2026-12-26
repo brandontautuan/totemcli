@@ -42,6 +42,21 @@ totem
 
 The npm package contains native Rust binaries for macOS and Linux on arm64 and x64. It runs without an install script or a model download.
 
+### Windows
+
+There is no native Windows build. Running the npm package from PowerShell stops with `EBADPLATFORM`. Use the Linux build through [WSL 2](https://learn.microsoft.com/windows/wsl/install) instead.
+
+1. In PowerShell as Administrator, run `wsl --install -d Ubuntu`. Restart Windows if it asks. If `wsl -l -v` doesn't list Ubuntu afterwards, run the command again.
+2. Open Ubuntu and run:
+
+   ```sh
+   cd ~
+   sudo apt update && sudo apt install -y nodejs npm
+   npx totemcli@latest --version
+   ```
+
+`which npm` should print `/usr/bin/npm`. A path under `/mnt/c/` is the Windows copy of npm. Install and sign in to Codex CLI or Claude Code inside Ubuntu as well.
+
 ### Updates
 
 A green **↑ Update available** notice shows your installed and available versions. Type `/update` to see the command for your installation. Run it in your shell, then restart TotemCLI. For a manual install, use the [release downloads](https://github.com/brandontautuan/totemcli/releases/latest).
