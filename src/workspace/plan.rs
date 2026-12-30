@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Component, Path},
     process::Stdio,
 };
 use tokio::{io::AsyncReadExt, process::Command};
@@ -239,9 +239,29 @@ fn warn_untracked(paths: &BTreeSet<String>) {
     }
 }
 
+// Resolve dot segments lexically. None means the path leaves the project.
+fn normalize(path: &Path) -> Option<std::path::PathBuf> {
+    let mut clean = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir if clean.pop() => {}
+            _ => return None,
+        }
+    }
+    Some(clean)
+}
+
 // Resolve only direct local modules. Package managers and dynamic imports
 // are left to explicit selection. A missing module stops verification.
-fn imports(file: &Source, mut known: impl FnMut(&str) -> bool) -> BTreeSet<String> {
+// `loaded` holds the files reached through #[path] during one traversal. Rust
+// looks for their child modules beside them, as it does for mod.rs.
+fn imports(
+    file: &Source,
+    loaded: &mut BTreeSet<String>,
+    mut known: impl FnMut(&str) -> bool,
+) -> BTreeSet<String> {
     let here = Path::new(&file.path);
     let parent = here.parent().unwrap();
     let mut edges = BTreeSet::new();
@@ -261,7 +281,8 @@ fn imports(file: &Source, mut known: impl FnMut(&str) -> bool) -> BTreeSet<Strin
         return edges;
     }
     let mut add = |base: &Path, name: &str| {
-        if let Some(path) = base.join(name).to_str()
+        if let Some(path) = normalize(&base.join(name))
+            && let Some(path) = path.to_str()
             && eligible(path)
             && known(path)
             && path != file.path
@@ -308,6 +329,11 @@ fn imports(file: &Source, mut known: impl FnMut(&str) -> bool) -> BTreeSet<Strin
                 continue;
             };
             if let Some(path) = path {
+                if let Some(target) = normalize(&parent.join(path))
+                    && let Some(target) = target.to_str()
+                {
+                    loaded.insert(target.to_owned());
+                }
                 add(parent, path);
                 continue;
             }
@@ -315,6 +341,7 @@ fn imports(file: &Source, mut known: impl FnMut(&str) -> bool) -> BTreeSet<Strin
                 here.file_name().unwrap().to_str(),
                 Some("lib.rs" | "main.rs" | "mod.rs")
             ) || entry(&file.path)
+                || loaded.contains(&file.path)
             {
                 parent.to_path_buf()
             } else {
@@ -425,6 +452,7 @@ pub async fn discover_target(
     for test in entries.into_iter().take(128) {
         tokio::task::yield_now().await;
         let mut ordered = vec![test.clone()];
+        let mut loaded = BTreeSet::new();
         let mut index = 0;
         while index < ordered.len() && ordered.len() <= 8 {
             let name = &ordered[index];
@@ -439,7 +467,7 @@ pub async fn discover_target(
                 );
                 cache.insert(name.clone(), src);
             }
-            for edge in imports(&cache[name], |p| known.contains(p)) {
+            for edge in imports(&cache[name], &mut loaded, |p| known.contains(p)) {
                 if !ordered.contains(&edge) {
                     ordered.push(edge);
                 }
@@ -495,8 +523,9 @@ pub async fn discover_target(
         "Scope exceeds 96 KiB. Select files explicitly."
     );
     let mut untracked = BTreeSet::new();
+    let mut loaded = BTreeSet::new();
     for id in &ids {
-        imports(&cache[id], |path| {
+        imports(&cache[id], &mut loaded, |path| {
             if !known.contains(path)
                 && !guards.iter().any(|g| Path::new(g) == Path::new(path))
                 && root.join(path).is_file()
@@ -575,8 +604,9 @@ pub async fn trace(root: &Path, files: &[Source], guards: &[String]) -> Result<V
         "Trace exceeds 96 KiB. Choose a narrower starting point."
     );
     let mut index = 0;
+    let mut loaded = BTreeSet::new();
     while index < pending.len() {
-        let edges = imports(&pending[index], |p| {
+        let edges = imports(&pending[index], &mut loaded, |p| {
             if guards.iter().any(|g| Path::new(g) == Path::new(p)) {
                 return false;
             }
@@ -626,7 +656,9 @@ fn rust_modules_with_visibility_and_path_attributes_are_discovered() {
         .into(),
         create: false,
     };
-    let found: Vec<_> = imports(&file, |_| true).into_iter().collect();
+    let found: Vec<_> = imports(&file, &mut BTreeSet::new(), |_| true)
+        .into_iter()
+        .collect();
     let mut expected = Vec::new();
     for name in ["parent", "scoped", "unix"] {
         expected.push(format!("src/{name}.rs"));
@@ -636,4 +668,42 @@ fn rust_modules_with_visibility_and_path_attributes_are_discovered() {
     expected.push("src/shared.rs".into());
     expected.sort();
     assert_eq!(found, expected);
+}
+
+#[test]
+fn rust_path_attributes_with_dot_segments_stay_inside_the_project() {
+    for (value, expected) in [
+        ("./impls/calc.rs", Some("src/impls/calc.rs")),
+        ("../calc.rs", Some("calc.rs")),
+        ("impls/../calc.rs", Some("src/calc.rs")),
+        ("../../calc.rs", None),
+        ("../src/../../calc.rs", None),
+        ("/calc.rs", None),
+    ] {
+        let file = Source {
+            path: "src/lib.rs".into(),
+            text: format!("#[path = \"{value}\"] mod calc;\n"),
+            create: false,
+        };
+        let found: Vec<_> = imports(&file, &mut BTreeSet::new(), |_| true)
+            .into_iter()
+            .collect();
+        let expected: Vec<String> = expected.into_iter().map(String::from).collect();
+        assert_eq!(found, expected, "{value}");
+    }
+}
+
+#[test]
+fn children_of_a_path_module_are_found_beside_it() {
+    let source = |path: &str, text: &str| Source {
+        path: path.into(),
+        text: text.into(),
+        create: false,
+    };
+    let mut loaded = BTreeSet::new();
+    let root = source("src/lib.rs", "#[path = \"./impls/calc.rs\"] mod calc;\n");
+    imports(&root, &mut loaded, |_| true);
+    let child = source("src/impls/calc.rs", "mod helper;\n");
+    let found: Vec<_> = imports(&child, &mut loaded, |_| true).into_iter().collect();
+    assert_eq!(found, ["src/impls/helper.rs", "src/impls/helper/mod.rs"]);
 }
