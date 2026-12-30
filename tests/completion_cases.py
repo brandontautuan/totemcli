@@ -4,6 +4,7 @@ import pty
 import select
 import shutil
 import subprocess
+import sys
 import termios
 import time
 from pathlib import Path
@@ -63,7 +64,20 @@ class CompletionTests:
         # Use an empty home so personal shell settings cannot change the result.
         home = self.root.parent / "home"
         home.mkdir(exist_ok=True)
-        return dict(PATH=self.env["PATH"], HOME=str(home), TERM="xterm-256color", LC_ALL="C.UTF-8")
+        # Stand in for the CLI and log each start, which Tab must never cause.
+        bins = self.root.parent / "bin"
+        bins.mkdir(exist_ok=True)
+        for name in ("totem", "totemcli"):
+            stub = bins / name
+            stub.write_text(f"#!/bin/sh\n{{ echo \"$0\"; printf '%s\\n' \"$@\"; echo end; }} >> '{self.log}'\n")
+            stub.chmod(0o755)
+        # Fish 4 waits for a reply that this terminal never sends.
+        return dict(PATH=f"{bins}:{self.env['PATH']}", HOME=str(home), TERM="xterm-256color",
+                    LC_ALL="C.UTF-8", fish_features="no-query-term")
+
+    @property
+    def log(self):
+        return self.root.parent / "ran"
 
     def offers(self, shell, script, *lines):
         flags = {"bash": ["--noprofile", "--norc"], "zsh": ["-f"], "fish": ["--no-config"]}[shell]
@@ -72,6 +86,7 @@ class CompletionTests:
             cwd=self.root, env=self.shell_env(), capture_output=True, text=True, timeout=20,
         )
         self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+        self.assertFalse(self.log.exists(), "Tab started the CLI")
         groups = proc.stdout.split("--end--\n")
         self.assertEqual(groups.pop(), "")
         self.assertEqual(len(groups), len(lines))
@@ -127,6 +142,9 @@ class CompletionTests:
             "totemcli --recover ": {"status", "diff", "finish", "undo", "keep"},
             "totemcli --recover status ": set(),
             "totemcli --computer ": {"apps", "doctor", "mcp", "state"},
+            "totemcli --computer mcp ": {"--app"},
+            "totemcli --computer mcp --app Notes --": {"--allow-actions", "--allow-images"},
+            "totemcli --computer apps ": set(),
             "totemcli --completions ": {"bash", "zsh", "fish"},
             "totemcli doctor --": {"--help"},
             "totemcli --sessions --": set(),
@@ -178,8 +196,18 @@ class CompletionTests:
         for shell in SHELLS:
             with self.subTest(shell=shell):
                 script = self.script(shell)
-                context, recover, shells = self.offers(
-                    shell, script, "totemcli --context ", "totemcli --recover ", "totemcli --completions ")
+                context, recover, shells, computer, agents = self.offers(
+                    shell, script, "totemcli --context ", "totemcli --recover ", "totemcli --completions ",
+                    "totemcli --computer ", "totemcli --agent ")
+                for value in agents:
+                    proc = subprocess.run([self.cli, "--agent", value, "hello"], cwd=self.root, env=self.env,
+                                          capture_output=True, text=True, timeout=5)
+                    self.assertNotIn("Unknown profile", proc.stderr, value)
+                # On a Mac this would list the apps that are really open.
+                for value in computer if sys.platform != "darwin" else ():
+                    proc = subprocess.run([self.cli, "--computer", value], cwd=self.root, env=self.env,
+                                          capture_output=True, text=True, timeout=5)
+                    self.assertNotIn("Use --computer doctor", proc.stderr, value)
                 for value in context:
                     proc = subprocess.run([self.cli, "--context", value, "--zzz"], cwd=self.root, env=self.env,
                                           capture_output=True, text=True, timeout=5)
@@ -193,27 +221,24 @@ class CompletionTests:
 
     def test_tab_key_completes_without_running_the_cli(self):
         (self.root / "my notes.py").touch()
-        bins = self.root.parent / "bin"
-        bins.mkdir()
-        log = self.root.parent / "ran"
-        for name in ("totem", "totemcli"):
-            # Log each start. Enter should be the only one.
-            stub = bins / name
-            stub.write_text(f"#!/bin/sh\n{{ echo \"$0\"; printf '%s\\n' \"$@\"; echo end; }} >> '{log}'\n")
-            stub.chmod(0o755)
+        # Enter should be the only start.
+        log = self.log
         cases = [
             ("totemcli --conte\tbal\t", ["--context", "balanced"]),
             ("totemcli --file my\t--edi\t", ["--file", "my notes.py", "--edit"]),
             ("totemcli --model cli:cl\t--js\t", ["--model", "cli:claude", "--json"]),
             ("totem --recover und\t", ["--recover", "undo"]),
             ("totem doc\t", ["doctor"]),
+            # A redirect target is a file. The CLI does not see it.
+            ("totemcli --json < my\t", ["--json"]),
+            ("totemcli --goal my\t", ["--goal", "my"]),
         ]
         for shell in SHELLS:
             with self.subTest(shell=shell):
                 script = self.script(shell)
                 env = self.shell_env()
                 home = Path(env["HOME"])
-                env.update(PATH=f"{bins}:{env['PATH']}", INPUTRC="/dev/null", ZDOTDIR=str(home),
+                env.update(INPUTRC="/dev/null", ZDOTDIR=str(home),
                            XDG_CONFIG_HOME=str(home / ".config"))
                 # Install the script as the README describes.
                 if shell == "bash":
@@ -235,6 +260,9 @@ class CompletionTests:
                         "function fish_prompt; echo -n 'ready> '; end\nset -g fish_greeting\n")
                     args = ["fish", "-i"]
                 for typed, expected in cases:
+                    if "--goal" in typed and shell == "bash" and subprocess.run(
+                            ["bash", "-c", "((BASH_VERSINFO[0] < 4))"]).returncode == 0:
+                        continue  # Bash 3.2 cannot turn file names off.
                     log.unlink(missing_ok=True)
                     screen = self.press(args, env, typed, log)
                     self.assertTrue(log.exists(), screen)

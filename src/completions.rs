@@ -1,10 +1,11 @@
 //! Prints completion scripts for `totemcli --completions SHELL`.
 //!
 //! Options, value names and descriptions come from the `HELP` text, so a new
-//! option is described once. The scripts are static. Pressing Tab never starts
+//! option is described once. Fixed words that can follow an option live in
+//! `MODES` and `values`. The scripts are static. Pressing Tab never starts
 //! TotemCLI, reads the project or uses the network.
 
-use crate::HELP;
+use crate::{HELP, native::Adapter};
 use anyhow::{Result, bail};
 
 pub const USAGE: &str = "Use --completions on its own with bash, zsh or fish.";
@@ -20,12 +21,14 @@ const MODES: &[(&str, &str)] = &[
 ];
 
 /// Fixed values for options. Some also accept a name that only the user knows.
-const VALUES: &[(&str, &str)] = &[
-    ("--agent", "solo auto"),
-    ("--backup", "auto off"),
-    ("--context", "lean balanced deep"),
-    ("--model", "codex cli:claude cli:pi cli:pi-bolt"),
-];
+fn values() -> [(&'static str, String); 4] {
+    [
+        ("--agent", "solo auto".into()),
+        ("--backup", "auto off".into()),
+        ("--context", "lean balanced deep".into()),
+        ("--model", Adapter::ALL.map(Adapter::id).join(" ")),
+    ]
+}
 
 /// One row of `HELP`, such as `  --file PATH      Select the source file`.
 struct Entry {
@@ -98,12 +101,26 @@ fn quote_fish(text: &str) -> String {
 }
 
 /// Write one `case` branch per row, leaving out rows with nothing to offer.
-fn branches(rows: &[(&str, &str)], indent: &str, action: impl Fn(&str) -> String) -> String {
+fn branches(
+    rows: &[(&str, impl AsRef<str>)],
+    indent: &str,
+    action: impl Fn(&str) -> String,
+) -> String {
     rows.iter()
+        .map(|(name, words)| (name, words.as_ref()))
         .filter(|(_, words)| !words.is_empty())
         .map(|(name, words)| format!("{indent}{name}) {} ;;", action(words)))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Fill the lists that the Bash and Zsh templates share.
+fn fill(template: &str, entries: &[Entry]) -> String {
+    let list = |keep: fn(&Entry) -> bool| names(entries.iter().filter(|e| keep(e)), "|");
+    template
+        .replace("@MODES@", &list(Entry::is_mode))
+        .replace("@WITH_VALUE@", &list(Entry::takes_value))
+        .replace("@WITH_PATH@", &list(Entry::takes_path))
 }
 
 // The shell code below also has to run on the Bash 3.2 that ships with macOS,
@@ -114,6 +131,8 @@ _totemcli() {
     local line=${COMP_LINE:0:COMP_POINT} flag= words= word i=1
     local cur=${line##*[[:space:]]}
     COMPREPLY=()
+    # Newer versions also ask about a redirect target. Leave those as files.
+    [[ ${COMP_WORDS[COMP_CWORD-1]} == *[\<\>] ]] && return
     if ((COMP_CWORD == 1)); then
         words='@ALL@'
     else
@@ -123,6 +142,9 @@ _totemcli() {
                     case ${COMP_WORDS[1]} in
 @MODE_WORDS@
                     esac
+                elif [[ "${COMP_WORDS[1]} ${COMP_WORDS[2]}" == '--computer mcp' ]]; then
+                    ((COMP_CWORD == 3)) && words=--app
+                    ((COMP_CWORD > 4)) && words='--allow-actions --allow-images'
                 fi
                 ;;
             *)
@@ -160,25 +182,14 @@ complete -o default -F _totemcli totemcli totem"#;
 
 fn bash(entries: &[Entry]) -> String {
     let set = |words: &str| format!("words='{words}'");
-    BASH.replace("@ALL@", &names(entries.iter(), " "))
+    fill(BASH, entries)
+        .replace("@ALL@", &names(entries.iter(), " "))
         .replace(
             "@OPTIONS@",
             &names(entries.iter().filter(|e| !e.is_mode()), " "),
         )
-        .replace(
-            "@MODES@",
-            &names(entries.iter().filter(|e| e.is_mode()), "|"),
-        )
         .replace("@MODE_WORDS@", &branches(MODES, &" ".repeat(24), set))
-        .replace(
-            "@WITH_VALUE@",
-            &names(entries.iter().filter(|e| e.takes_value()), "|"),
-        )
-        .replace(
-            "@WITH_PATH@",
-            &names(entries.iter().filter(|e| e.takes_path()), "|"),
-        )
-        .replace("@VALUES@", &branches(VALUES, &" ".repeat(24), set))
+        .replace("@VALUES@", &branches(&values(), &" ".repeat(24), set))
 }
 
 const ZSH: &str = r#"#compdef totemcli totem
@@ -203,6 +214,9 @@ _totemcli() {
                 case $words[2] in
 @MODE_WORDS@
                 esac
+            elif [[ "$words[2] $words[3]" == '--computer mcp' ]]; then
+                (( CURRENT == 4 )) && compadd -- --app
+                (( CURRENT > 5 )) && compadd -- --allow-actions --allow-images
             fi
             return
             ;;
@@ -241,22 +255,11 @@ fn zsh(entries: &[Entry]) -> String {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    ZSH.replace("@MODE_ROWS@", &rows(true))
+    fill(ZSH, entries)
+        .replace("@MODE_ROWS@", &rows(true))
         .replace("@OPTION_ROWS@", &rows(false))
-        .replace(
-            "@MODES@",
-            &names(entries.iter().filter(|e| e.is_mode()), "|"),
-        )
         .replace("@MODE_WORDS@", &branches(MODES, &" ".repeat(20), add))
-        .replace(
-            "@WITH_VALUE@",
-            &names(entries.iter().filter(|e| e.takes_value()), "|"),
-        )
-        .replace(
-            "@WITH_PATH@",
-            &names(entries.iter().filter(|e| e.takes_path()), "|"),
-        )
-        .replace("@VALUES@", &branches(VALUES, &" ".repeat(8), add))
+        .replace("@VALUES@", &branches(&values(), &" ".repeat(8), add))
 }
 
 const FISH: &str = r#"# Fish completion for TotemCLI, printed by `totemcli --completions fish`.
@@ -267,6 +270,10 @@ function __totemcli_after
     set -l words (commandline -opc)
     test (count $words) -eq 2; and test "$words[2]" = "$argv[1]"
 end
+function __totemcli_desktop
+    set -l words (commandline -opc)
+    test "$words[2] $words[3]" = '--computer mcp'; and test (count $words) $argv
+end
 function __totemcli_options
     set -l words (commandline -opc)
     not contains -- "$words[2]" @MODES@
@@ -275,10 +282,13 @@ complete -c totemcli -e
 complete -c totem -e
 complete -c totem -w totemcli
 complete -c totemcli -f
+complete -c totemcli -n '__totemcli_desktop -eq 3' -a --app
+complete -c totemcli -n '__totemcli_desktop -gt 4' -a '--allow-actions --allow-images'
 @RULES@"#;
 
 fn fish(entries: &[Entry]) -> String {
     let mut rules = Vec::new();
+    let fixed = values();
     for entry in entries {
         let about = quote_fish(entry.about);
         // Fish lists options only after a dash. Register modes as plain words,
@@ -294,7 +304,7 @@ fn fish(entries: &[Entry]) -> String {
         if !entry.short.is_empty() {
             names += &format!(" -s {}", entry.short.trim_start_matches('-'));
         }
-        let values = VALUES.iter().find(|(name, _)| *name == entry.name);
+        let values = fixed.iter().find(|(name, _)| *name == entry.name);
         let value = match values {
             Some((_, words)) => format!(" -x -a '{words}'"),
             None if entry.takes_path() => " -r -F".into(),
@@ -354,15 +364,19 @@ mod tests {
     #[test]
     fn static_values_belong_to_listed_options() {
         let entries = entries();
-        for (name, _) in MODES.iter().chain(VALUES) {
-            assert!(entries.iter().any(|e| e.name == *name), "{name}");
+        let values = values();
+        let rows = || {
+            MODES
+                .iter()
+                .map(|(name, words)| (*name, *words))
+                .chain(values.iter().map(|(name, words)| (*name, words.as_str())))
+        };
+        for (name, _) in rows() {
+            assert!(entries.iter().any(|e| e.name == name), "{name}");
         }
         for entry in entries.iter().filter(|e| e.value == "MODE") {
             assert!(
-                MODES
-                    .iter()
-                    .chain(VALUES)
-                    .any(|(name, words)| *name == entry.name && !words.is_empty()),
+                rows().any(|(name, words)| name == entry.name && !words.is_empty()),
                 "{} needs its values listed",
                 entry.name
             );
