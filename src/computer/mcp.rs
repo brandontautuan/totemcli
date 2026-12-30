@@ -111,16 +111,31 @@ impl Server {
             .find(|v| v["name"] == name)
             .context("Tool unavailable or disabled for this session.")?;
         let empty = json!({});
-        let args = params.get("arguments").unwrap_or(&empty);
+        let args = params
+            .get("arguments")
+            .filter(|v| !v.is_null())
+            .unwrap_or(&empty);
         let properties = &tool["inputSchema"]["properties"];
         let args_map = args.as_object().context("Expected an argument object.")?;
         for (k, v) in args_map {
             let schema = properties.get(k).context("Unexpected argument.")?;
+            if let Some(expected) = schema.get("const") {
+                ensure!(v == expected, "App is outside this session.");
+            }
             if let Some(choices) = schema["enum"].as_array() {
                 ensure!(choices.contains(v), "Unsupported action.");
             }
             if schema["type"] == "string" {
-                ensure!(v.is_string(), "Expected a string.");
+                let s = v.as_str().context("Expected a string.")?;
+                if let Some(max) = schema["maxLength"].as_u64() {
+                    ensure!(s.len() as u64 <= max, "Text exceeds maximum length.");
+                }
+            }
+            if schema["type"] == "integer" {
+                let n = v.as_u64().context("Expected a positive integer.")?;
+                if let Some(min) = schema["minimum"].as_u64() {
+                    ensure!(n >= min, "Integer below minimum.");
+                }
             }
         }
         for key in tool["inputSchema"]["required"].as_array().unwrap() {
@@ -180,11 +195,15 @@ impl Server {
     fn handle(&mut self, request: Value) -> Option<Value> {
         let id = request.get("id")?;
         let error = |code: i32, message: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
-        if request["jsonrpc"] != "2.0" || !(id.is_string() || id.is_number()) {
+        let valid_id = id.is_i64() || id.is_u64() || id.as_str().is_some_and(|s| s.len() <= 512);
+        let Some(method) = request["method"].as_str() else {
+            return Some(error(-32600, "Invalid request"));
+        };
+        if request["jsonrpc"] != "2.0" || !valid_id {
             return Some(error(-32600, "Invalid request"));
         }
         let params = &request["params"];
-        let result = match request["method"].as_str()? {
+        let result = match method {
             "initialize" if !self.initialized => {
                 self.initialized = true;
                 let version = params["protocolVersion"]
@@ -230,4 +249,133 @@ pub(super) fn serve(args: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn server_new_validates_flags_and_app_scope() {
+        assert!(Server::new(&args(&[])).is_err());
+        assert!(Server::new(&args(&["--app", ""])).is_err());
+        assert!(Server::new(&args(&["--app", "-bad"])).is_err());
+        assert!(Server::new(&args(&["--app", "Demo", "--unknown"])).is_err());
+
+        let readonly = Server::new(&args(&["--app", "Demo"])).unwrap();
+        assert!(!readonly.actions);
+        assert!(!readonly.images);
+        let names: Vec<_> = readonly
+            .tools()
+            .into_iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, vec!["list_apps", "get_app_state"]);
+
+        let full = Server::new(&args(&[
+            "--app",
+            "Demo",
+            "--allow-actions",
+            "--allow-images",
+        ]))
+        .unwrap();
+        assert!(full.actions);
+        assert!(full.images);
+        assert!(full.tools().iter().any(|t| t["name"] == "screenshot"));
+        assert!(full.tools().iter().any(|t| t["name"] == "click"));
+    }
+
+    #[test]
+    fn handle_enforces_lifecycle_and_strict_jsonrpc_ids() {
+        let mut server = Server::new(&args(&["--app", "Demo"])).unwrap();
+
+        // Notifications return None.
+        assert_eq!(
+            server.handle(json!({"jsonrpc":"2.0","method":"notifications/initialized"})),
+            None
+        );
+
+        // Pre-initialization tools/list is refused, ping works.
+        let early = server
+            .handle(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .unwrap();
+        assert_eq!(early["error"]["code"], -32002);
+        let ping = server
+            .handle(json!({"jsonrpc":"2.0","id":2,"method":"ping"}))
+            .unwrap();
+        assert_eq!(ping["result"], json!({}));
+
+        // Float IDs, oversized string IDs, and missing method return -32600.
+        for bad in [
+            json!({"jsonrpc":"2.0","id":1.5,"method":"ping"}),
+            json!({"jsonrpc":"2.0","id":"x".repeat(513),"method":"ping"}),
+            json!({"jsonrpc":"2.0","id":3,"method":42}),
+        ] {
+            let reply = server.handle(bad).unwrap();
+            assert_eq!(reply["error"]["code"], -32600);
+        }
+
+        // Initialize negotiates supported protocol version and rejects duplicate init.
+        let init = server
+            .handle(json!({
+                "jsonrpc":"2.0","id":4,"method":"initialize",
+                "params":{"protocolVersion":"2025-06-18"}
+            }))
+            .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+        let reinit = server
+            .handle(json!({"jsonrpc":"2.0","id":5,"method":"initialize","params":{}}))
+            .unwrap();
+        assert_eq!(reinit["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn call_enforces_schema_bounds_and_stale_snapshots() {
+        let mut server = Server::new(&args(&["--app", "Demo", "--allow-actions"])).unwrap();
+        server.desktop.app = Some(App {
+            name: "Demo".into(),
+            pid: 42,
+            window: 1,
+        });
+
+        // Null arguments work for zero-arg tools.
+        let apps = server
+            .call(&json!({"name":"list_apps","arguments":null}))
+            .unwrap();
+        assert!(
+            apps["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Demo")
+        );
+
+        // Invalid app scope, unknown args, and disabled screenshot fail cleanly.
+        assert!(
+            server
+                .call(&json!({"name":"list_apps","arguments":{"app":"Other"}}))
+                .is_err()
+        );
+        assert!(
+            server
+                .call(&json!({"name":"list_apps","arguments":{"extra":1}}))
+                .is_err()
+        );
+        assert!(server.call(&json!({"name":"screenshot"})).is_err());
+
+        // Integer minimum, maxLength, enum, and stale-snapshot checks.
+        for bad in [
+            json!({"name":"click","arguments":{"snapshot":0,"element_index":1}}),
+            json!({"name":"click","arguments":{"snapshot":1,"element_index":0}}),
+            json!({"name":"click","arguments":{"snapshot":"1","element_index":1}}),
+            json!({"name":"set_value","arguments":{"snapshot":1,"element_index":1,"text":"a".repeat(4097)}}),
+            json!({"name":"scroll","arguments":{"snapshot":1,"element_index":1,"direction":"diagonal"}}),
+            json!({"name":"click","arguments":{"snapshot":1,"element_index":1}}),
+        ] {
+            assert!(server.call(&bad).is_err(), "{bad}");
+        }
+    }
 }
