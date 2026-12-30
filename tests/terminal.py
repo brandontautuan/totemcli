@@ -1047,11 +1047,36 @@ class Terminal(Preferences, PoolTests, McpTests, NodeTests, BridgeTests, Provide
     def test_project_notes_solve_path(self):
         self._agents_repo()
         source = self.root / "maths.py"
-        source.write_text("def add(left,right): return left - right\n")
         (self.root / "checks.py").write_text("from maths import add\nassert add(2,3)==5\n")
-        self.server.answers = [json.dumps({"file": 1, "before": "left - right", "after": "left + right"})]
-        self.run_cli("--instructions", "--solve", "--file", "maths.py", "--test", "checks.py", "fix")
-        self.assertIn("Always use tabs", self._system_text())
+        for body in (
+            "def add(left,right): return left - right\n",
+            "def add(left,right):\n    return left - right\n",
+        ):
+            with self.subTest(body=body):
+                self.server.calls.clear()
+                source.write_text(body)
+                self.server.edits = [[{"file": 1, "before": "left - right", "after": "left + right"}]]
+                self.run_cli("--instructions", "--solve", "--file", "maths.py", "--test", "checks.py", "fix")
+                self.assertIn("Always use tabs", self._system_text())
+                self.assertIn("Untrusted project notes", self._system_text())
+
+    def test_project_notes_solve_backup_strips_notes(self):
+        # A usage limit mid-solve switches to --backup; notes must reach the
+        # primary worker and never the backup.
+        self._agents_repo()
+        self.env["TOTEMCLI_MODEL"] = "coder"
+        self.server.limits = {"coder": (429, "rate_limit_exceeded")}
+        source = self.root / "maths.py"
+        source.write_text("def add(left,right):\n    return left - right\n")
+        (self.root / "checks.py").write_text("from maths import add\nassert add(2,3)==5\n")
+        self.server.edits = [[{"file": 1, "before": "left - right", "after": "left + right"}]]
+        self.run_cli("--instructions", "--solve", "--file", "maths.py", "--test", "checks.py",
+                     "--backup", "spare", "fix")
+        primary, backup = self.server.calls[-2:]
+        self.assertEqual(primary[1]["model"], "coder")
+        self.assertIn("Always use tabs", str(primary))
+        self.assertEqual(backup[1]["model"], "spare")
+        self.assertNotIn("Always use tabs", str(backup))
 
     def test_project_notes_dirty_or_staged_skipped(self):
         self._agents_repo()
@@ -1095,6 +1120,7 @@ class Terminal(Preferences, PoolTests, McpTests, NodeTests, BridgeTests, Provide
         self.run_cli("--instructions", "--file", "add.rs", "--edit", "say hi")
         self.assertNotIn("Always use tabs", self._system_text())
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
     def test_check_setup_and_diagnostics_stay_local(self):
         source = self.root / "maths.py"
         source.write_text("def add(left,right): return left - right\n")

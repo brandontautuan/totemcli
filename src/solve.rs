@@ -198,10 +198,14 @@ impl Job<'_> {
                     None => {}
                 }
             }
+            // The short single-function format swaps the base prompt but must
+            // still carry any enabled project notes appended to `system` (and
+            // their mid-job refreshes).
             let prompt = if signature.is_some() {
-                function::PROMPT
+                let notes = &system[crate::instructions::strip_notes(&system).len()..];
+                format!("{}{notes}", function::PROMPT)
             } else {
-                &system
+                system.clone()
             };
             let result = turn
                 .send(
@@ -209,7 +213,7 @@ impl Job<'_> {
                     model,
                     agent,
                     vec![
-                        json!({"role":"system","content":prompt}),
+                        json!({"role":"system","content":&prompt}),
                         json!({"role":"user","content":data.to_string()}),
                     ],
                     crate::provider::Output::Silent,
@@ -404,8 +408,14 @@ impl Session {
             );
             Some(check)
         };
+        let (notes, notes_sig) = match self.project_notes() {
+            Some((section, sig)) => (Some(section), Some(sig)),
+            None => (None, None),
+        };
         let job = Job {
             session: self,
+            notes,
+            notes_sig,
             task,
             files: files.to_vec(),
             tests: tests.to_vec(),
