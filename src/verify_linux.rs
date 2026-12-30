@@ -1,7 +1,7 @@
 //! Native Linux verifier. bubblewrap gives checked code the limits that the
 //! `sandbox-exec` profile gives it on macOS. There is no unsandboxed fallback.
 //!
-//! The sandbox has no /proc. Checked Python could otherwise read the runner's
+//! Checked code gets no /proc. Python could otherwise read the runner's
 //! completion marker from /proc/self/mem and print a pass for broken code.
 use super::*;
 use nix::libc;
@@ -186,6 +186,9 @@ pub(super) fn isolated(
         bind("--bind", &build);
         bind("--bind-try", &work.join("Cargo.lock"));
         bind("--ro-bind-try", Path::new("/etc/alternatives"));
+        // Rust's bundled linker finds itself through /proc/self/exe. This
+        // sandbox holds no completion marker, and its /proc shows no host process.
+        cmd.args(["--proc", "/proc"]);
     } else {
         forbid_processes(&mut cmd)?;
     }

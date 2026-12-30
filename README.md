@@ -484,7 +484,7 @@ Finish and undo stop on conflicting edits. Undo removes a file created by this p
 
 ## Ask for a feature or a fix
 
-In a Git checkout, name one tracked Python, Rust, JavaScript or TypeScript implementation file. A direct request uses one worker by default. Ask for a second opinion to include an independent reviewer.
+In a Git checkout on macOS or [Linux with bubblewrap](docs/integrations.md#native-checks-on-linux), name one tracked Python, Rust, JavaScript or TypeScript implementation file. A direct request uses one worker by default. Ask for a second opinion to include an independent reviewer.
 
 ```text
 ❯ /permissions ask
@@ -503,7 +503,7 @@ TotemCLI looks for a linked check when selecting a file, or uses the files and c
 
 ## Fix a bug with a swarm
 
-Open TotemCLI in a Git checkout with a failing regression test. Plan with one worker and ask for a second opinion when you're ready.
+On macOS or [Linux with bubblewrap](docs/integrations.md#native-checks-on-linux), open TotemCLI in a Git checkout with a failing regression test. Plan with one worker and ask for a second opinion when you're ready.
 
 ```text
 ❯ working on pickup.py. should we let people book until closing?

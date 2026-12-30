@@ -18,7 +18,7 @@ The latency test measures startup, a saved session's `/status` command and a syn
 
 Run `python3 tests/client_configs.py` after a release build with Python 3.11+. It parses all eight snippet variants from the [config helper](../examples/client_config.py), starts each selected command from another directory and requests context or local help. The check also requires five invalid selections to exit with no configuration. Launching an entry directly does not test the editor itself.
 
-Start with `make check`. The terminal suite exercises the [JSON, MCP, ACP and provider interfaces](integrations.md) through real subprocesses, loopback providers and temporary projects. Tests include old MCP clients, malformed requests, cancellation, out-of-scope file references, private guards, partial streams and disjoint changes in one file. A Node.js 24+ installation enables the native macOS Node cases.
+Start with `make check`. The terminal suite exercises the [JSON, MCP, ACP and provider interfaces](integrations.md) through real subprocesses, loopback providers and temporary projects. Tests include old MCP clients, malformed requests, cancellation, out-of-scope file references, private guards, partial streams and disjoint changes in one file. A Node.js 24+ installation enables the native Node cases.
 
 ```sh
 cargo build --locked --release
@@ -193,7 +193,7 @@ The pool suite launches independent loopback servers with the same model ID and 
 
 The Auto cases check both router HTTP formats, local continuations, returning to a previous topic, a builder and reviewer across 120 follow-ups, quota and context handoffs, and recovery after restart. They inspect the actual requests sent to each fixture. The fixtures exercise the router protocol without loading model weights. Use `/route keep going` and `/context` in a live Auto session to compare the choice and available room before the next turn.
 
-Regression cases cover negated requests, review failover with a third worker, an explicit pool backup, escaped file contents and one-call limits. The MCP fixture compares the backup’s actual input before and after approval. The macOS verifier tests also change the selected guard after applying a patch and require a new check before reporting a pass.
+Regression cases cover negated requests, review failover with a third worker, an explicit pool backup, escaped file contents and one-call limits. The MCP fixture compares the backup’s actual input before and after approval. The native verifier tests also change the selected guard after applying a patch and require a new check before reporting a pass.
 
 To test a personal model's routing decisions, use a fresh session with the Rust and Python profiles, no named pool and no external router. Select `/agent auto`. Preview `/route How would you handle an empty input?` before any work, after a Python debugging question and after a Rust compiler question. Check for an abstention on the first preview, then `@python` and `@rust`. Repeat in reverse order. A new question with an explicit language should still change specialists. Live previews can incur usage and replies can vary.
 
@@ -235,7 +235,7 @@ For a long run, introduce a formatting rule midway, advance beyond the configure
 
 ## Live multi-module repair without a router
 
-Use `python3 tests/project.py --live` on macOS with a signed-in Codex CLI. This can incur up to two worker requests. It creates a disposable Rust project and asks for changes in the parser and formatter. The timer covers the failing baseline, worker attempts and verification. The runner then checks that the project is untouched, applies the reviewed patch to the fixture and grades boundary cases and 10,003 round trips in the isolated verifier. The worker never receives the held-out checks. No Cargo build script runs.
+Use `python3 tests/project.py --live` on macOS or [Linux with bubblewrap](integrations.md#native-checks-on-linux) with a signed-in Codex CLI. This can incur up to two worker requests. It creates a disposable Rust project and asks for changes in the parser and formatter. The timer covers the failing baseline, worker attempts and verification. The runner then checks that the project is untouched, applies the reviewed patch to the fixture and grades boundary cases and 10,003 round trips in the isolated verifier. The worker never receives the held-out checks. No Cargo build script runs.
 
 ## Check project workflows
 
@@ -272,7 +272,7 @@ This scores 12 specialist decisions from [the fixture set](../eval/router-cases.
 
 ## Live coding comparison
 
-Use macOS, a signed-in Codex CLI, Git, Python 3 and the same router endpoint. Start with one synthetic task. If the connection and results look right, run the full six-task set separately. The full run includes the smoke task.
+Use macOS or [Linux with bubblewrap](integrations.md#native-checks-on-linux), a signed-in Codex CLI, Git, Python 3 and the same router endpoint. Start with one synthetic task. If the connection and results look right, run the full six-task set separately. The full run includes the smoke task.
 
 ```sh
 python3 tests/compare.py --live --router --case median

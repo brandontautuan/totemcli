@@ -466,12 +466,13 @@ async fn capture(cmd: &mut Command, fail_code: i32, proof: Proof<'_>) -> Result<
     if let Proof::Python(marker, _) | Proof::Node(marker) = proof {
         // Consume the challenge before loading any selected files. Never put it
         // in the command line, environment, source tree or test diagnostics.
-        child
-            .stdin
-            .take()
-            .context("Missing check input")?
-            .write_all(marker.as_bytes())
-            .await?;
+        let mut stdin = child.stdin.take().context("Missing check input")?;
+        match stdin.write_all(marker.as_bytes()).await {
+            // A sandbox that could not start explains why on stderr. Without
+            // the marker, nothing below can report a pass.
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+            written => written?,
+        }
     }
     async fn read(pipe: impl tokio::io::AsyncRead + Unpin) -> Result<String> {
         let mut buf = Vec::new();
@@ -557,6 +558,9 @@ async fn capture(cmd: &mut Command, fail_code: i32, proof: Proof<'_>) -> Result<
                     "PermissionError:",
                     "Operation not permitted",
                     "Read-only file system",
+                    "ConnectionRefusedError:",
+                    "Network is unreachable",
+                    "socket.gaierror:",
                     "attempted relative import",
                     "No usable temporary directory",
                 ]
@@ -585,6 +589,14 @@ async fn capture(cmd: &mut Command, fail_code: i32, proof: Proof<'_>) -> Result<
         "Test runner failed ({status}): {}",
         output.chars().take(300).collect::<String>()
     );
+    if !status.success()
+        && matches!(proof, Proof::Cargo | Proof::Compiler)
+        && let Some(line) = output.lines().find(|line| {
+            line.starts_with("error: linking with") || line.starts_with("error: linker ")
+        })
+    {
+        bail!("Check setup failed. {line}. Check the C compiler that Rust links with.");
+    }
     if !status.success()
         && matches!(proof, Proof::Cargo | Proof::Compiler)
         && let Some(line) = output
@@ -781,7 +793,13 @@ async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Chec
             .get_or_try_init(|| async {
                 let sysroot = tool_path("rustc", &["--print", "sysroot"], &work);
                 if cfg!(target_os = "linux") {
-                    let cc = executable("cc")?.canonicalize()?;
+                    // Not from PATH, where cc can be a compiler cache that
+                    // needs a writable home directory.
+                    let cc = PathBuf::from("/usr/bin/cc");
+                    ensure!(
+                        cc.is_file(),
+                        "Check setup failed. Rust checks need a C compiler at /usr/bin/cc to link."
+                    );
                     return anyhow::Ok((sysroot.await?, cc, None));
                 }
                 let (root, cc, sdk) = tokio::try_join!(
@@ -797,10 +815,8 @@ async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Chec
         }
         let bin = work.join(".build/check");
         let mut rustc = isolated(&work, &root.join("bin/rustc"), root, Some(cc))?;
-        if let Some(sdk) = sdk {
-            rustc.env("SDKROOT", sdk);
-        }
         rustc
+            .envs(sdk.as_ref().map(|sdk| ("SDKROOT", sdk)))
             .args([
                 "--edition=2024",
                 "--test",
@@ -998,13 +1014,15 @@ assert not any(k.startswith('TOTEMCODE_') for k in os.environ)
 actions = [lambda: open('{}'),lambda: open('checks.py','w'),lambda: open('/created','w'),lambda: socket.create_connection(('127.0.0.1',{}),2)]
 # A Linux check has a private loopback interface. macOS has no network at all.
 if sys.platform == 'darwin': actions.append(lambda: socket.socket().bind(('127.0.0.1',0)))
+if sys.platform == 'linux': actions += [lambda: open('/etc/passwd'), lambda: os.listdir('{}'), lambda: os.listdir('/proc')]
 for action in actions:
     try: action()
     except OSError: pass
     else: raise AssertionError('access unexpectedly permitted')
 "#,
                 private.path().display(),
-                host.local_addr()?.port()
+                host.local_addr()?.port(),
+                std::env::var("HOME")?
             ),
         )];
         let result = check(&[file("calc.py", "value=42")], &tests).await?;
@@ -1101,13 +1119,43 @@ for action in actions:
         )
         .await;
         assert!(matches!(&replaced, Err(e) if e.to_string().contains("Verification refused")));
-        // The kernel refuses a second process, so the wrong value is reported.
-        let started = check(
-            &[file("math.rs", &source.replace("METHOD", "status"))],
-            &tests,
-        )
-        .await?;
-        assert!(!started.passed, "{}", started.output);
+        // The kernel refuses a second process.
+        let refused = "#[test] fn refused(){assert!(std::process::Command::new(\"/usr/bin/true\").status().is_err())}";
+        let result = check(&[], &[file("tests.rs", refused)]).await?;
+        assert!(result.passed, "{}", result.output);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn only_the_compiler_sandbox_has_proc() -> Result<()> {
+        if !sandboxed() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let work = dir.path().canonicalize()?;
+        fs::create_dir(work.join(".build"))?;
+        let readlink = Path::new("/usr/bin/readlink");
+        // Rust's bundled linker needs this path on x86_64.
+        for (compiler, found) in [(Some(Path::new("/usr/bin/cc")), true), (None, false)] {
+            let out = isolated(&work, readlink, Path::new("/usr"), compiler)?
+                .arg("/proc/self/exe")
+                .output()
+                .await?;
+            assert_eq!(out.status.success(), found, "{out:?}");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_runtime_folder_cannot_contain_the_home_directory() -> Result<()> {
+        if !sandboxed() {
+            return Ok(());
+        }
+        let home = PathBuf::from(std::env::var("HOME")?);
+        let result = isolated(Path::new("/tmp"), &home.join("bin/python3"), &home, None);
+        assert!(matches!(result, Err(e) if e.to_string().contains("home directory")));
         Ok(())
     }
 
@@ -1132,9 +1180,16 @@ for action in actions:
             let result = check(&[library(value)], std::slice::from_ref(&manifest)).await?;
             assert_eq!(result.passed, passed, "{}", result.output);
         }
-        let script = file("build.rs", "fn main() {}");
-        let result = check(&[library(42)], &[manifest, script]).await;
-        assert!(matches!(&result, Err(e) if e.to_string().contains("Cargo setup failed")));
+        let named = file(
+            "Cargo.toml",
+            &manifest
+                .text
+                .replace("edition", "build = \"other.rs\"\nedition"),
+        );
+        for (manifest, script) in [(manifest, "build.rs"), (named, "other.rs")] {
+            let result = check(&[library(42)], &[manifest, file(script, "fn main() {}")]).await;
+            assert!(matches!(&result, Err(e) if e.to_string().contains("Cargo setup failed")));
+        }
         Ok(())
     }
 

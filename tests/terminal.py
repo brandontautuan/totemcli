@@ -872,6 +872,29 @@ class Terminal(Preferences, PoolTests, McpTests, NodeTests, BridgeTests, Provide
         elapsed = time.monotonic() - started
         self.assertLess(elapsed, 4, proc.stdout)
 
+    @unittest.skipUnless(sys.platform == "linux" and NATIVE, "Linux verifier")
+    def test_missing_or_refused_sandbox_never_runs_the_check(self):
+        (self.root / "add.py").write_text("def add(a, b): return a - b\n")
+        ran = self.root / "ran"
+        # Writing here is possible only if the check runs without a sandbox.
+        (self.root / "check.py").write_text(f"open({str(ran)!r}, 'w')\nassert True\n")
+        refused = self.root.parent / "refused"
+        refused.write_text("#!/bin/sh\necho 'bwrap: No permissions to create new namespace' >&2\nexit 1\n")
+        refused.chmod(0o755)
+        flags = ("--file", "add.py", "--test", "check.py")
+        for replacement, reason in [("/dev/null", "require bubblewrap"), (refused, "No permissions")]:
+            # Replace the program for this process tree only.
+            outer = ["/usr/bin/bwrap", "--dev-bind", "/", "/", "--bind", str(replacement), "/usr/bin/bwrap"]
+            for mode in (("--check",), ("--solve", "fix add")):
+                proc = subprocess.run([*outer, CLI, *flags, *mode], cwd=self.root, env=self.env,
+                                      capture_output=True, text=True, timeout=20)
+                shown = proc.stdout + proc.stderr
+                self.assertNotEqual(proc.returncode, 0, shown)
+                self.assertIn(reason, shown)
+                self.assertNotRegex(shown, "Passed|Failed check")
+                self.assertFalse(ran.exists())
+        self.assertFalse(self.server.calls)
+
     def test_doctor_missing_optional_pytest_is_not_a_failure(self):
         home = self.root.parent
         python = home / "python3"

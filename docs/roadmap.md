@@ -93,7 +93,7 @@ The [live comparison](../tests/compare.py) used six synthetic single-file Python
 
 TotemCLI received the selected file and check directly, ran isolated verification and returned a patch that the benchmark applied. Direct Codex used workspace tools to inspect, edit and test each fixture. The order alternated by task. Timing excluded the final held-out grading step. The small sample and different workflows limit what these times can tell us about other projects. No cost data was collected.
 
-To run the current two-way comparison on macOS, use a signed-in Codex CLI and run the following from the repository root. **This runs 12 live tasks and may incur charges.**
+To run the current two-way comparison on macOS or [Linux with bubblewrap](integrations.md#native-checks-on-linux), use a signed-in Codex CLI and run the following from the repository root. **This runs 12 live tasks and may incur charges.**
 
 ```sh
 cargo build --release --locked

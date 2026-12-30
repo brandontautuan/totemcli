@@ -265,6 +265,11 @@ pub fn run() -> bool {
             }
             .to_owned(),
         );
+        if ready && !is_executable(Path::new("/usr/bin/cc")) {
+            lines.push(
+                "  [info] cc        · no /usr/bin/cc, needed only for Rust checks".to_owned(),
+            );
+        }
         ready
     };
     #[cfg(not(target_os = "linux"))]
@@ -276,9 +281,6 @@ pub fn run() -> bool {
             "  [info] node      · unavailable, optional for JavaScript and TypeScript checks"
                 .to_owned()
         });
-    }
-    if cfg!(target_os = "linux") && native && find_on_path("cc").is_none() {
-        lines.push("  [info] cc        · unavailable, needed only for Rust checks".to_owned());
     }
     if cfg!(target_os = "macos") {
         let sandbox = Path::new("/usr/bin/sandbox-exec");

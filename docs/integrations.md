@@ -192,7 +192,7 @@ The static scanner follows simple relative imports, re-exports, literal `import(
 
 ## Native checks on Linux
 
-Install [bubblewrap](https://github.com/containers/bubblewrap) from your distribution, for example with `sudo apt install bubblewrap`. Then run `totemcli doctor` to confirm that this host can start a sandbox. Native checks cover Python, unittest, pytest, `node:test`, Rust test roots and offline Cargo packages. Rust checks also need `cc`.
+Install [bubblewrap](https://github.com/containers/bubblewrap) from your distribution, for example with `sudo apt install bubblewrap`. Then run `totemcli doctor` to confirm that this host can start a sandbox. Native checks cover Python, unittest, pytest, `node:test`, Rust test roots and offline Cargo packages. Rust checks also need a C compiler at `/usr/bin/cc`.
 
 Ubuntu 24.04 and newer can refuse the user namespaces that bubblewrap needs. If `doctor` reports this, enable the AppArmor profile that Ubuntu ships for it.
 
@@ -202,7 +202,7 @@ sudo ln -s /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmo
 sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 ```
 
-Checked code sees a read-only copy of the selected files, `/usr` and the selected runtime. It gets no home directory, host network, `/proc` or new processes. Rust sources that use `exec` are refused because such a program could print its own passing result. If bubblewrap is missing or cannot start, the check fails. There is no unrestricted fallback.
+Checked code sees a read-only copy of the selected files, `/usr` and the selected runtime. It gets no home directory, host network, `/proc` or new processes. A missing file or a refused connection can therefore mean that the sandbox blocked it. Rust sources that use `exec` are refused because such a program could print its own passing result. If bubblewrap is missing or cannot start, the check fails. There is no unrestricted fallback.
 
 ## Use a local container
 

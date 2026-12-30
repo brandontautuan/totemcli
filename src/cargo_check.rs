@@ -5,7 +5,11 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{collections::BTreeSet, path::Path};
 
+const BUILD_SCRIPT: &str =
+    "Cargo setup failed. Build scripts are not supported in isolated checks.";
+
 pub(super) async fn run(work: &Path, root: &Path, cc: &Path, sdk: Option<&Path>) -> Result<Check> {
+    ensure!(!work.join("build.rs").is_file(), BUILD_SCRIPT);
     let build = work.join(".build");
     let target = build.join("target");
     let locked = work.join("Cargo.lock").is_file();
@@ -15,10 +19,8 @@ pub(super) async fn run(work: &Path, root: &Path, cc: &Path, sdk: Option<&Path>)
         std::fs::File::create_new(work.join("Cargo.lock"))?;
     }
     let mut cargo = isolated(work, &root.join("bin/cargo"), root, Some(cc))?;
-    if let Some(sdk) = sdk {
-        cargo.env("SDKROOT", sdk);
-    }
     cargo
+        .envs(sdk.map(|sdk| ("SDKROOT", sdk)))
         .env("RUSTC", root.join("bin/rustc"))
         .env("CARGO_HOME", build.join("home"))
         .env("CARGO_INCREMENTAL", "0")
@@ -54,12 +56,9 @@ pub(super) async fn run(work: &Path, root: &Path, cc: &Path, sdk: Option<&Path>)
     let mut binaries = BTreeSet::new();
     for line in compiled.output.lines() {
         let event: Value = serde_json::from_str(line)?;
-        // The macOS profile cannot start one. Refuse the result elsewhere,
-        // since a build script can write to the folder with the test binaries.
-        ensure!(
-            event["reason"] != "build-script-executed",
-            "Cargo setup failed. Build scripts are not supported in isolated checks."
-        );
+        // A manifest can name another script. The macOS profile cannot start
+        // one. Elsewhere it could write to the folder with the test binaries.
+        ensure!(event["reason"] != "build-script-executed", BUILD_SCRIPT);
         if event["reason"] == "compiler-artifact"
             && event["profile"]["test"] == true
             && let Some(path) = event["executable"].as_str()
