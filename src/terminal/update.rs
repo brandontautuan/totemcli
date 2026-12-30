@@ -202,6 +202,7 @@ impl Updates {
     }
 
     pub fn show(&self) {
+        let ahead = self.latest.get().is_some_and(|v| newer(VERSION, v));
         let text = if self.disabled {
             format!("TotemCLI v{VERSION} · update checks disabled")
         } else if let Some(latest) = self.latest.get() {
@@ -212,6 +213,8 @@ impl Updates {
                 } else {
                     format!("v{VERSION} → v{latest}  ·  Restart TotemCLI after updating.")
                 }
+            } else if ahead {
+                format!("TotemCLI v{VERSION} · newer than npm (v{latest})")
             } else if stable(latest).is_some() {
                 format!("TotemCLI v{VERSION} · up to date")
             } else {
@@ -221,7 +224,11 @@ impl Updates {
             format!("TotemCLI v{VERSION} · latest version not yet available")
         };
         let path = env::current_exe().unwrap_or_default();
-        let command = instruction(&path);
+        let mut command = instruction(&path);
+        // GitHub can publish before npm. The npm commands would then downgrade.
+        if ahead && command.ends_with("totemcli@latest") {
+            command = RELEASES;
+        }
         let label = if command == RELEASES {
             "Releases"
         } else {
