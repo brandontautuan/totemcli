@@ -1,4 +1,5 @@
 mod bridge;
+mod completions;
 mod computer;
 mod continuity;
 mod doctor;
@@ -34,6 +35,9 @@ const HELP: &str = "\
 TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   --model NAME     codex, cli:claude, cli:pi, cli:pi-bolt or an HTTP model ID
                    HTTP formats · chat-completions:ID, responses:ID, messages:ID
+  --file PATH      Select the source file to ask about, edit or check
+  --edit           Print a proposed diff for the selected file without writing it
+  --solve          Repair the selected file against --test in a temporary copy
   --capabilities   List protocols, features and detected workers as JSON, offline
   --agent NAME     Set the default profile for this run · solo, auto or a name
   --backup MODE    auto, off or a specific backup model (scripts default to off)
@@ -49,7 +53,8 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   --project        Select editable modules imported by --test for a verified repair
   --add PATH       Select up to seven more editable files alongside --file
   --create PATH    Include an explicitly named new file in the proposed diff
-  --test PATH [--with PATH]  Run isolated checks for Python, Rust or Node.js
+  --test PATH      Run isolated checks for Python, Rust or Node.js
+  --with PATH      Include a supporting file in the checks · repeat up to six
   --pytest PATH    Run one pytest file with the selected Python installation
   --guard PATH     Additional test kept out of model prompts · repeat up to three
   --team A,B       Check two independent patches and compare passing results
@@ -61,10 +66,14 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   --goal TEXT      Pin a requirement for this session's workers
   --session NAME   Create a private checkpoint for this run
   --resume NAME    Reopen a session. Add --diff to print a saved proposal
+  --diff           Print the saved proposal with --resume NAME
   --candidates     List saved alternatives as JSON with --resume NAME
   --pick AGENT     Export one current diff with --resume NAME without applying it
   --sessions       List saved sessions, newest first (read-only)
   --recover        Inspect an interrupted multi-file apply in this directory
+  --completions SHELL  Print a completion script for bash, zsh or fish
+  -h, --help       Show this help
+  -V, --version    Show the installed version
   doctor           Print a local health and environment report · no model call
 
   /help            Show all commands and keyboard shortcuts
@@ -1649,6 +1658,12 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
         output_line(bridge::capabilities())?;
         return Ok(());
     }
+    if args.next_if(|arg| arg == "--completions").is_some() {
+        let shell = args.next().unwrap_or_default();
+        ensure!(args.next().is_none(), completions::USAGE);
+        output_line(completions::script(&shell)?)?;
+        return Ok(());
+    }
     if args.next_if(|arg| arg == "doctor").is_some() {
         match args.next().as_deref() {
             None => {
@@ -1775,6 +1790,7 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
                 ensure!(pick.is_none(), "Choose one candidate.");
                 pick = Some(args.next().context("Expected an agent name")?);
             }
+            "--completions" => bail!(completions::USAGE),
             "--sessions" => bail!("Use --sessions on its own."),
             "--session" | "--resume" => {
                 ensure!(named.is_none(), "Choose one session");
