@@ -48,7 +48,7 @@ def _main():
     FunctionType, ModuleType = types.FunctionType, types.ModuleType
     TestCase, TestSuite, TestResult = unittest.TestCase, unittest.TestSuite, unittest.TestResult
     loader = unittest.TestLoader()
-    load_case = loader.loadTestsFromTestCase
+    load_case, case_names = loader.loadTestsFromTestCase, loader.getTestCaseNames
     run_suite = TestSuite.run
 
     def fail(message, code):
@@ -381,7 +381,19 @@ def _main():
         fail("", 1)
 
     # ---- unittest ---------------------------------------------------------
+    def find(cls, name):
+        for base in cls.__mro__:
+            if name in vars_(base):
+                return vars_(base)[name]
+        return None
+
+    def refuse_overrides(bases):
+        for base in bases:
+            if id_(base) not in known and any_(key in protected for key in vars_(base)):
+                setup_error(f"{base.__name__} overrides unittest internals. Verification refused.")
+
     classes = []
+    cases = {}
     for name, methods in case_methods.items():
         cls = scope.get(name)
         if not isinstance_(cls, type_):
@@ -393,21 +405,34 @@ def _main():
         for method in methods:
             if not own(cls.__dict__.get(method), method, scope):
                 setup_error(f"Could not verify {name}.{method}. Define test methods directly.")
-        for base in cls.__mro__[1:]:
-            if id_(base) in known:
-                continue
-            if any_(key in protected for key in vars_(base)):
-                setup_error(f"{base.__name__} overrides unittest internals. Verification refused.")
+        refuse_overrides(cls.__mro__[1:])
         classes.append(cls)
+        cases[cls] = methods
 
-    expected = {(cls, m) for cls in classes for m in case_methods[cls.__name__]}
-    shape = {cls: (cls.__mro__, {m: cls.__dict__.get(m) for m in case_methods[cls.__name__]}) for cls in classes}
+    # unittest also runs classes that only inherit their tests, were imported
+    # or were defined inside a block. Leaving one out would hide its failures.
+    for cls in list_(scope.values()):
+        if not isinstance_(cls, type_) or id_(cls) in known or not issubclass_(cls, TestCase):
+            continue
+        if any_(cls is seen for seen in classes):
+            continue
+        methods = list_(case_names(cls))
+        if not methods:
+            continue
+        if any_(type_(base) is not type_ for base in cls.__mro__):
+            setup_error(f"{cls.__name__} uses a custom metaclass. Verification refused.")
+        refuse_overrides(cls.__mro__)
+        classes.append(cls)
+        cases[cls] = methods
+
+    expected = {(cls, m) for cls in classes for m in cases[cls]}
+    shape = {cls: (cls.__mro__, {m: find(cls, m) for m in cases[cls]}) for cls in classes}
 
     def intact():
         if state["tampered"] or not same(pristine, framework()):
             setup_error("The test framework was modified during the check. Verification refused.")
         for cls, (mro, methods) in shape.items():
-            if cls.__mro__ != mro or any_(cls.__dict__.get(m) is not f for m, f in methods.items()):
+            if cls.__mro__ != mro or any_(find(cls, m) is not f for m, f in methods.items()):
                 setup_error(f"The test class {cls.__name__} changed during the check.")
 
     def report(test, err):
@@ -468,6 +493,9 @@ def _main():
         setup_error("No active unittest cases. Include at least one test that runs.")
     if skipped or irregular:
         setup_error("Incomplete unittest suite. Resolve skipped or expected failures.")
+    # An imported test can fail the check. Only the check file can prove a pass.
+    if active and not assertions[0] and not any_(own(find(cls, m), m, scope) for cls, m in started):
+        setup_error("Only imported unittest cases ran. Define at least one test in the check file.")
     if not active and not assertions[0]:
         setup_error(
             "No assertions executed. Use assert, a zero-argument test_* function or unittest.TestCase."

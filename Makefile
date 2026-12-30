@@ -11,12 +11,14 @@ lint:
 
 test:
 	python3 tests/test_score.py
+	python3 tests/test_check.py
 	cargo test --locked --all-targets
 	cargo build --locked
 	TC_BUILD=debug python3 tests/terminal.py -v
 
 check-release:
 	python3 tests/test_score.py
+	python3 tests/test_check.py
 	cargo test --locked --release --all-targets
 	cargo build --locked --release
 	./target/release/totemcli --version
