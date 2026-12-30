@@ -16,6 +16,43 @@ use std::{
 pub const MAX_FILE: usize = 128 * 1024;
 pub const MAX_EDITS: usize = 64;
 
+/// Ask and Auto are initial preferences. Preview locks TotemCLI patch and
+/// recovery writes for the entire process, independently of saved settings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EditPolicy {
+    Saved,
+    Ask,
+    Auto,
+    Preview,
+}
+
+pub fn edit_policy() -> Result<EditPolicy> {
+    static POLICY: std::sync::LazyLock<Option<EditPolicy>> = std::sync::LazyLock::new(|| {
+        Some(match std::env::var_os("TOTEMCLI_PERMISSIONS") {
+            None => EditPolicy::Saved,
+            Some(mode) => match mode.to_str()? {
+                "ask" => EditPolicy::Ask,
+                "auto" => EditPolicy::Auto,
+                "preview" => EditPolicy::Preview,
+                _ => return None,
+            },
+        })
+    });
+    POLICY.context("Set TOTEMCLI_PERMISSIONS to ask, auto or preview.")
+}
+
+pub fn preview_only() -> bool {
+    matches!(edit_policy(), Ok(EditPolicy::Preview) | Err(_))
+}
+
+fn require_patch_writes() -> Result<()> {
+    ensure!(
+        edit_policy()? != EditPolicy::Preview,
+        "Preview only · patch writes are disabled for this process. Inspect /diff or /recover diff."
+    );
+    Ok(())
+}
+
 fn allowed(path: &str) -> bool {
     !path.is_empty()
         && !path.contains(['\\', ':'])
@@ -581,6 +618,7 @@ impl Proposal {
     }
 
     pub fn apply(&self, root: &Path) -> Result<()> {
+        require_patch_writes()?;
         ensure!(
             !self.check_failed,
             "The pending test failed or did not finish. Retry /check pending or /discard this patch."

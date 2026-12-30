@@ -68,7 +68,13 @@ struct Run {
 #[derive(Default)]
 pub struct Jobs {
     last: RefCell<Option<Run>>,
-    draft: RefCell<String>,
+    draft: RefCell<SavedDraft>,
+}
+
+#[derive(Default)]
+struct SavedDraft {
+    line: String,
+    cursor: usize,
 }
 
 struct Line;
@@ -120,8 +126,9 @@ impl Jobs {
         self.draft.take();
     }
 
-    pub fn take_draft(&self) -> String {
-        self.draft.take()
+    pub fn take_draft(&self) -> (String, usize) {
+        let SavedDraft { line, cursor } = self.draft.take();
+        (line, cursor)
     }
 
     pub fn completed(&self, index: usize, detail: &str) {
@@ -535,7 +542,7 @@ impl Jobs {
         } else if !line.is_empty() {
             match self.question(line) {
                 Ok(false) => {
-                    if self.save_draft(line) {
+                    if self.save_draft(line, line.len()) {
                         eprintln!("  Draft saved · Enter to send after this run");
                     }
                 }
@@ -546,16 +553,18 @@ impl Jobs {
     }
 
     #[cfg(unix)]
-    pub fn save_draft(&self, line: &str) -> bool {
+    pub fn save_draft(&self, line: &str, cursor: usize) -> bool {
+        debug_assert!(line.is_char_boundary(cursor));
         let mut draft = self.draft.borrow_mut();
-        if draft.len() + line.len() + usize::from(!draft.is_empty()) > 32_000 {
+        if draft.line.len() + line.len() + usize::from(!draft.line.is_empty()) > 32_000 {
             eprintln!("  Draft full. Keep the next message for the prompt.");
             return false;
         }
-        if !draft.is_empty() {
-            draft.push('\n');
+        if !draft.line.is_empty() {
+            draft.line.push('\n');
         }
-        draft.push_str(line);
+        draft.cursor = draft.line.len() + cursor;
+        draft.line.push_str(line);
         true
     }
 }
@@ -597,4 +606,23 @@ pub(crate) fn input() -> Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> 
     // other handle can close or replace its descriptor during the run.
     unsafe { tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) }
         .ok()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::Jobs;
+
+    #[test]
+    fn a_follow_up_retains_its_caret_after_a_saved_line_and_a_full_buffer() {
+        let jobs = Jobs::default();
+        assert!(jobs.save_draft("first", 5));
+        assert!(jobs.save_draft("界!", "界".len()));
+        assert!(!jobs.save_draft(&"x".repeat(32_000), 0));
+        let (line, cursor) = jobs.take_draft();
+        assert_eq!(line.split_at(cursor), ("first\n界", "!"));
+        assert_eq!(jobs.take_draft(), (String::new(), 0));
+        assert!(jobs.save_draft("next", 0));
+        jobs.clear();
+        assert_eq!(jobs.take_draft(), (String::new(), 0));
+    }
 }

@@ -273,6 +273,9 @@ impl Transaction {
 }
 
 pub fn run(root: &Path, action: &str) -> Result<()> {
+    if matches!(action, "finish" | "undo" | "keep") {
+        super::require_patch_writes()?;
+    }
     ensure!(
         matches!(action, "" | "status" | "diff" | "finish" | "undo" | "keep"),
         "Use /recover status, diff, finish, undo or keep."
@@ -316,6 +319,12 @@ pub fn run(root: &Path, action: &str) -> Result<()> {
             }
             if let Err(error) = txn.verify_guards(root) {
                 println!("  {error}");
+            }
+            if super::preview_only() {
+                println!(
+                    "  Preview only · use /recover diff or totemcli --recover diff to review."
+                );
+                return Ok(());
             }
             println!("  Actions · diff to review · finish to complete · undo to restore");
             println!("  keep removes the recovery copy and keeps current files.");

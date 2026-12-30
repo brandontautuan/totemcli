@@ -34,7 +34,7 @@ Linux covers portable behavior and the [optional container verifier](docs/integr
 
 ## Where to work
 
-- [Terminal](src/terminal.rs), [image attachments](src/images.rs) and the [welcome screen](src/lib.rs) handle interactive input. Keep the welcome monochrome and [colored change previews](src/workspace/render.rs) separate from plain script output.
+- [Terminal](src/terminal.rs), [image attachments](src/images.rs) and the [welcome screen](src/lib.rs) handle interactive input. Keep permission labels readable without color. Keep terminal styling and [colored change previews](src/workspace/render.rs) out of plain script output.
 - [Desktop controls](src/computer.rs) have their own app scope and review step. Test with a disposable app as described in the [testing guide](docs/testing.md).
 - [Provider](src/provider.rs) and [native adapters](src/native.rs) handle dispatch. Keep extra workers and sharing across accounts under user control.
 - [Repair](src/solve.rs), [verification](src/verify.rs) and [workspace](src/workspace.rs) enforce the review boundary. Models propose changes. Only the operator can authorize writes.

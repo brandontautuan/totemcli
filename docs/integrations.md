@@ -12,6 +12,8 @@ These interfaces require TotemCLI 0.6.0 or later. For an [installed release](../
 
 **These interfaces leave your workspace unchanged.** A successful preview is a diff for you to review. The normal interactive terminal has its own [write settings](../README.md#choose-when-to-write). Only use trusted runtimes and check files. Verification executes code in a temporary copy.
 
+In this source build, `TOTEMCLI_PERMISSIONS=preview` locks patch and recovery writes for the lifetime of the process. Run `TOTEMCLI_PERMISSIONS=preview "$TC" --capabilities` and require the boolean `edits.previewOnly` to be true before relying on this lock. A missing field means the installed version has no such guarantee. Keep the variable set for the actual invocation. Session storage, communication with providers, desktop actions and external tools have separate permissions.
+
 ## Try it without an account
 
 The following example requires the macOS verifier with Python 3 or the [optional container](#use-a-local-container). Use the installed command or set `TC` to the absolute path of your build. The new directory contains only this example.

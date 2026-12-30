@@ -44,7 +44,8 @@ pub fn capabilities() -> Value {
             "acp":{"version":1,"promptTypes":["text","resource_link"]},
             "maxInputBytes":MAX_FRAME, "writes":false
         },
-        "edits":{"maxFiles":8,"maxFileBytes":crate::workspace::MAX_FILE,"maxEdits":crate::workspace::MAX_EDITS},
+        "edits":{"maxFiles":8,"maxFileBytes":crate::workspace::MAX_FILE,"maxEdits":crate::workspace::MAX_EDITS,
+            "previewOnly":crate::workspace::preview_only()},
         "verifier":{
             "nativeMacOS":cfg!(target_os = "macos"),"localDocker":cfg!(unix),
             "nodeMinimumMajor":24

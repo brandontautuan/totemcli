@@ -13,7 +13,8 @@ use std::{
     task::Poll,
 };
 use totemcli::{BAR, DOCK_HINT, DOCK_PROMPT, dimensions, footer};
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Default)]
 struct Draft {
@@ -29,16 +30,25 @@ struct Draft {
 impl Draft {
     fn previous(&self) -> usize {
         self.line[..self.cursor]
-            .char_indices()
+            .grapheme_indices(true)
             .next_back()
             .map_or(0, |(n, _)| n)
     }
 
     fn next(&self) -> usize {
         self.line[self.cursor..]
-            .chars()
+            .graphemes(true)
             .next()
-            .map_or(self.cursor, |ch| self.cursor + ch.len_utf8())
+            .map_or(self.cursor, |cluster| self.cursor + cluster.len())
+    }
+
+    // An insertion (such as a joiner between two emoji) or deletion can
+    // merge previously separate glyphs. Keep the caret on the right edge.
+    fn align(&mut self) {
+        if self.cursor > 0 && self.cursor < self.line.len() {
+            self.cursor = self.previous();
+            self.cursor = self.next();
+        }
     }
 
     // Never dispatch a pasted command. The ordinary editor must see a new
@@ -53,11 +63,7 @@ impl Draft {
                     self.pasted = true;
                 }
                 b"\x1b[201~" => self.paste = false,
-                _ if byte.is_ascii_digit() || byte == b';' => {
-                    if self.escape.len() < 24 {
-                        return;
-                    }
-                }
+                _ if (byte.is_ascii_digit() || byte == b';') && self.escape.len() < 24 => return,
                 _ if self.paste => {}
                 b"\x1b\x1b" => *self = Self::default(),
                 b"\x1b[Z" => {
@@ -67,8 +73,13 @@ impl Draft {
                 }
                 b"\x1b[D" => self.cursor = self.previous(),
                 b"\x1b[C" => self.cursor = self.next(),
-                b"\x1b[H" => self.cursor = 0,
-                b"\x1b[F" => self.cursor = self.line.len(),
+                b"\x1b[H" | b"\x1bOH" | b"\x1b[1~" => self.cursor = 0,
+                b"\x1b[F" | b"\x1bOF" | b"\x1b[4~" => self.cursor = self.line.len(),
+                b"\x1b[3~" => {
+                    self.line.drain(self.cursor..self.next());
+                    self.align();
+                    self.full = false;
+                }
                 _ => {}
             }
             self.escape.clear();
@@ -89,6 +100,7 @@ impl Draft {
                 let pos = self.previous();
                 self.line.drain(pos..self.cursor);
                 self.cursor = pos;
+                self.align();
                 self.full = false;
             }
             21 if !self.paste => *self = Self::default(),
@@ -101,6 +113,7 @@ impl Draft {
                     Ok(s) if s.chars().all(crate::provider::visible) => {
                         self.line.insert_str(self.cursor, s);
                         self.cursor += s.len();
+                        self.align();
                     }
                     Err(e) if e.error_len().is_none() => return,
                     _ => {}
@@ -118,8 +131,8 @@ impl Draft {
             let line = self.line.replace(['\n', '\t'], " ");
             let mut start = self.cursor;
             let mut pos = 0;
-            for (i, c) in line[..self.cursor].char_indices().rev() {
-                let width = c.width().unwrap_or(0);
+            for (i, cluster) in line[..self.cursor].grapheme_indices(true).rev() {
+                let width = cluster.width();
                 if pos + width > cols - 7 {
                     break;
                 }
@@ -135,7 +148,7 @@ impl Draft {
             (visible, hint, pos)
         };
         let top = rows - 3;
-        let status = footer(cols, model, hint);
+        let status = totemcli::highlight_mode(&footer(cols, model, hint));
         let caret = pos + 5;
         let page = format!(
             "\x1b[{top};1H{DOCK_PROMPT}{label}\x1b[0m\n{BAR}\x1b[0m\n{status}\x1b[{};{caret}H",
@@ -214,7 +227,7 @@ impl Drop for Dock<'_> {
         let _ = io::stdout().write_all(b"\x1b[?2004l\x1b[?2026l");
         let _ = io::stdout().flush();
         if !self.draft.line.is_empty() {
-            self.jobs.save_draft(&self.draft.line);
+            self.jobs.save_draft(&self.draft.line, self.draft.cursor);
         }
     }
 }
@@ -325,4 +338,88 @@ pub(super) async fn during<T>(
         Poll::Pending
     });
     STREAM.scope(Cell::new(Stream::Idle), turn).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn type_keys(draft: &mut Draft, text: &str) {
+        let jobs = Jobs::default();
+        for byte in text.bytes() {
+            draft.key(byte, &jobs, None);
+        }
+    }
+
+    #[test]
+    fn live_arrows_delete_one_grapheme_at_a_time() {
+        for group in ["e\u{301}", "👨‍👩‍👧‍👦", "🏳️‍🌈", "👍🏽", "🇹🇼", "界"]
+        {
+            let mut draft = Draft::default();
+            type_keys(&mut draft, &format!("a{group}b"));
+            type_keys(&mut draft, "\x1b[D\x1b[D");
+            assert_eq!(draft.cursor, 1, "{group}");
+            type_keys(&mut draft, "\x1b[C");
+            assert_eq!(draft.cursor, 1 + group.len());
+            type_keys(&mut draft, "\x7f");
+            assert_eq!(draft.line, "ab", "{group}");
+            assert_eq!(draft.cursor, 1);
+            type_keys(&mut draft, "\x01\x7f\x05\x7f");
+            assert_eq!(draft.line, "a");
+        }
+    }
+
+    #[test]
+    fn live_caret_and_horizontal_scroll_keep_complete_glyphs() {
+        let mut draft = Draft::default();
+        let cluster = "🧑🏾‍💻";
+        type_keys(&mut draft, &format!("{}{}x", "界".repeat(12), cluster));
+        let (text, pos) = draft.draw(20, 20, "local");
+        assert!(text.contains(&format!("{cluster}x")));
+        assert_eq!(pos.caret, 18);
+        type_keys(&mut draft, "\x15");
+        type_keys(&mut draft, &format!("hi {cluster}"));
+        let (_, pos) = draft.draw(41, 20, "local");
+        assert_eq!(pos.caret, 10);
+    }
+
+    #[test]
+    fn insertion_can_join_the_next_grapheme() {
+        let mut draft = Draft::default();
+        type_keys(&mut draft, "👩💻!");
+        type_keys(&mut draft, "\x1b[D\x1b[D\u{200d}");
+        assert_eq!(draft.cursor, "👩‍💻".len());
+        type_keys(&mut draft, "\x7f");
+        assert_eq!(draft.line, "!");
+        assert_eq!(draft.cursor, 0);
+    }
+
+    #[test]
+    fn home_end_and_forward_delete_respect_paste_and_cluster_boundaries() {
+        let mut d = Draft::default();
+        type_keys(&mut d, "🇵🇹👩‍💻a\x1bOH\x1b[3~");
+        assert_eq!(d.line, "👩‍💻a");
+        assert_eq!(d.cursor, 0);
+        type_keys(&mut d, "\x1b[200~\x1b[3~\x1bOF\x1b[201~");
+        assert_eq!(d.line, "👩‍💻a");
+        assert_eq!(d.cursor, 0);
+        type_keys(&mut d, "\x1b[4~\x1b[3~");
+        assert_eq!(d.cursor, d.line.len());
+        type_keys(&mut d, "\x1b[1~\x1b[3~");
+        assert_eq!(d.line, "a");
+        type_keys(&mut d, "\x1bOF");
+        assert_eq!(d.cursor, 1);
+    }
+
+    #[test]
+    fn live_paste_never_runs_and_escape_recovers() {
+        let mut draft = Draft::default();
+        type_keys(&mut draft, "\x1b[200~e\u{301}\n/apply\n\x1b[201~");
+        assert!(draft.pasted && !draft.paste);
+        assert_eq!(draft.line, "e\u{301}\n/apply\n");
+        type_keys(&mut draft, "\x15\x1b[1234567890123456789012x");
+        assert_eq!(draft.line, "x");
+        type_keys(&mut draft, "\x1b\x1b");
+        assert!(draft.line.is_empty());
+    }
 }

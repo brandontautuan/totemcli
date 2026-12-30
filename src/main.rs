@@ -79,7 +79,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /agent [NAME]    Select Solo, automatic routing or a profile
   Talk to Claude   Switch this chat · ask Claude to … for one message
   /settings        Change model, agent, context, permissions and backup
-  /permissions     Auto edits by default · /permissions ask to review · /default saves
+  /permissions     Review or change the edit policy · /permissions ask or auto
   Shift+Tab        Toggle Auto edits and Ask first without clearing your draft
   /disconnect      Remove active API or /disconnect @NAME for a pooled model
   Ctrl+S           Select a screen area to attach on macOS · Esc cancels
@@ -135,6 +135,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /update          Show release status and how to update this installation
   /quit            Exit · Ctrl+C twice at the prompt · Esc twice to clear the draft
 
+Set TOTEMCLI_PERMISSIONS=preview to disable applying edits and recovery writes.
 Set TOTEMCLI_BASE_URL to an API root, including /v1. HTTP defaults to local Ollama.
 Use --model NAME (Chat Completions), responses:NAME, messages:NAME,
 codex, cli:claude, cli:pi or cli:pi-bolt. HTTP prefixes keep the configured root.";
@@ -735,7 +736,7 @@ impl Session {
                 self.clear_last_check();
                 self.status();
             }
-            "/help" | "/" => println!("{HELP}"),
+            "/help" | "/" => terminal::commands::help(arg),
             "/settings" => {
                 self.status();
                 println!(
@@ -1646,6 +1647,7 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
     let mut args = env::args().skip(1).peekable();
     if args.next_if(|arg| arg == "--capabilities").is_some() {
         ensure!(args.next().is_none(), "Use --capabilities on its own.");
+        workspace::edit_policy()?;
         output_line(bridge::capabilities())?;
         return Ok(());
     }
@@ -1718,7 +1720,7 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
-                output_line(HELP)?;
+                output_line(terminal::commands::reference())?;
                 return Ok(());
             }
             "-V" | "--version" => {

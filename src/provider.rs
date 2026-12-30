@@ -556,9 +556,16 @@ pub fn agents() -> Result<Vec<Agent>> {
         return Ok(agents);
     };
     let absolute = std::path::absolute(path)?;
-    let bytes =
-        crate::journal::personal_file(&absolute)?.context("Cannot open TOTEMCLI_AGENTS file")?;
-    let agents: Vec<Agent> = serde_json::from_slice(&bytes)?;
+    let bytes = crate::journal::personal_file(&absolute)
+        .context("Cannot read the TOTEMCLI_AGENTS profile")?
+        .context("Cannot open TOTEMCLI_AGENTS file")?;
+    let agents: Vec<Agent> = serde_json::from_slice(&bytes).map_err(|error| {
+        anyhow::anyhow!(
+            "Invalid TOTEMCLI_AGENTS profile at line {}, column {}. Check the format against examples/agents.json.",
+            error.line(),
+            error.column()
+        )
+    })?;
     ensure!(agents.len() <= 64, "At most 64 agents are supported");
     for (i, a) in agents.iter().enumerate() {
         ensure!(

@@ -1,4 +1,5 @@
 //! Interactive-only state. Scripts never see menus, prompts or history.
+pub(crate) mod commands;
 mod composer;
 mod connect;
 pub(crate) mod highlight;
@@ -7,8 +8,9 @@ mod live;
 mod motion;
 pub(crate) mod reply;
 mod speaker;
+mod start;
 mod update;
-use crate::{HELP, Session, images, native::Adapter, provider::clean, split, summon};
+use crate::{Session, images, native::Adapter, provider::clean, split, summon};
 use anyhow::{Result, ensure};
 pub(crate) use motion::before_reply;
 use rustyline::{
@@ -39,6 +41,7 @@ struct Shortcuts {
     palette: composer::Palette,
     status: String,
     follow_up: bool,
+    review: Option<&'static str>,
     just_selected: bool,
     committing: std::cell::Cell<bool>,
     exit: composer::Exit,
@@ -128,13 +131,7 @@ fn editor(
     logo: motion::Logo,
     decorated: bool,
 ) -> Result<Editor<Shortcuts, MemHistory>> {
-    let words: Vec<_> = HELP
-        .lines()
-        .filter_map(|line| {
-            let first = line.split_whitespace().next()?;
-            first.starts_with('/').then(|| first.to_string())
-        })
-        .collect();
+    let words = commands::names().map(str::to_owned).collect();
     let agents = agent_hints(session);
     let config = Config::builder()
         .color_mode(if decorated {
@@ -196,6 +193,7 @@ fn editor(
         palette: composer::Palette::default(),
         status: String::new(),
         follow_up: false,
+        review: None,
         just_selected: false,
         committing: std::cell::Cell::new(false),
         exit,
@@ -206,8 +204,32 @@ fn editor(
     Ok(editor)
 }
 
+// Keep paths, URLs and model names intact in scrollback. Wrap on word
+// boundaries when available, letting the terminal handle a single long token.
+fn status_line(text: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let mut result = String::from("  ");
+    let mut used = 2;
+    for word in text.split_inclusive(' ') {
+        if used > 4 && used + word.trim_end().width() >= width {
+            result.truncate(result.trim_end().len());
+            result.push_str("\n    ");
+            used = 4;
+        }
+        result.push_str(word);
+        used += word.width();
+    }
+    result
+}
+
 fn edit_label(ask: bool) -> &'static str {
-    if ask { "Ask first" } else { "Auto edits" }
+    if crate::workspace::preview_only() {
+        "Preview only"
+    } else if ask {
+        "Ask first"
+    } else {
+        "Auto edits"
+    }
 }
 
 impl Session {
@@ -322,11 +344,12 @@ impl Session {
         }
         let model = clean(self.model_label());
         let mut label = model.into_owned();
-        if !follow_up || self.agent_label() != "solo" {
+        let detailed = !follow_up && totemcli::columns() >= 40;
+        if detailed || self.agent_label() != "solo" {
             label.push_str(&format!("  ·  {}", clean(self.agent_label())));
         }
         let window = self.state.settings.window.name();
-        if !follow_up || window != "balanced" {
+        if detailed || window != "balanced" {
             label.push_str(&format!("  ·  {window}"));
         }
         if self.auto_review {
@@ -441,6 +464,7 @@ impl Session {
                 }
                 menu
             }
+            "/permissions" if crate::workspace::preview_only() => return None,
             "/permissions" => {
                 let mut menu = composer::Picker::new("Edit permissions  ·  Shift+Tab");
                 menu.add("Auto edits    Write workspace changes", "/permissions auto");
@@ -547,21 +571,51 @@ impl Session {
         }
         details.extend(self.selection());
         if !decorated {
-            details.push(format!(
-                "  {}  ·  Shift+Tab to change  ·  /help  ·  Ctrl+C twice to exit",
-                edit_label(self.state.settings.ask_edits)
-            ));
+            let access = edit_label(self.state.settings.ask_edits);
+            let mode = if crate::workspace::preview_only() {
+                "Patch writes disabled"
+            } else {
+                "Shift+Tab to change"
+            };
+            let columns = totemcli::columns();
+            if columns < 24 {
+                details.push(format!("  {access}  /?"));
+            } else if columns < 40 {
+                details.push(format!("  {access}  ·  /help"));
+            } else {
+                details.push(status_line(
+                    &format!("{access}  ·  {mode}  ·  /help  ·  Ctrl+C twice to exit"),
+                    columns,
+                ));
+            }
         }
         if crate::workspace::recovery::pending(&self.root) {
             details.push(
                 "  Interrupted multi-file write · /recover to inspect · no changes replayed".into(),
             );
         }
+        let width = totemcli::columns();
+        for line in &mut details {
+            if decorated {
+                line.insert_str(0, "   ");
+            } else if width < 40 {
+                *line = status_line(line.trim_start(), width);
+            }
+        }
         motion::Logo::new(
             decorated,
             clean(&project.to_string_lossy()).into_owned(),
             details,
             updates,
+            if self.state.proposal.is_some() || self.state.review_paused() {
+                start::Start::Review
+            } else if self.state.model.is_empty() {
+                start::Start::Setup
+            } else if self.state.file.is_some() {
+                start::Start::File
+            } else {
+                start::Start::Ready
+            },
         )
     }
 
@@ -591,42 +645,94 @@ impl Session {
         } else {
             model
         };
-        println!(
-            "  {}  ·  {}  ·  {mode}",
-            clean(name),
-            crate::native::describe(model)
-        );
-        println!(
-            "  {provider}  ·  {}",
-            clean(self.state.file.as_deref().unwrap_or("no file attached"))
-        );
-        println!("  Selected by {}", self.model_source);
-        println!(
-            "  {}  ·  Shift+Tab to change edit permissions",
-            edit_label(self.state.settings.ask_edits)
-        );
-        println!(
-            "  Agent · {} · {} context",
+        let file = clean(self.state.file.as_deref().unwrap_or("no file attached"));
+        let worker = crate::native::describe(model);
+        let access = edit_label(self.state.settings.ask_edits);
+        let change = if crate::workspace::preview_only() {
+            "Patch writes disabled"
+        } else if self.interactive && totemcli::styled() {
+            "Shift+Tab"
+        } else {
+            "Shift+Tab to change edit permissions"
+        };
+        let width = totemcli::columns();
+        let styled = self.interactive && totemcli::styled() && width >= 32;
+        let line = |text: &str| {
+            if styled || width < 48 {
+                println!("{}", status_line(text, width));
+            } else {
+                println!("  {text}");
+            }
+        };
+        if styled {
+            let group = if self.state.team.is_empty() {
+                String::new()
+            } else {
+                format!("  ·  {mode}")
+            };
+            println!("  \x1b[1;36mSession\x1b[0m  {}{group}", clean(name));
+            line(&format!("Model     {worker}"));
+            line(&format!("Provider  {}", clean(provider)));
+            line(&format!("Source    {}", self.model_source));
+            line(&format!("Edits     {access}  ·  {change}"));
+        } else {
+            line(&format!("{}  ·  {worker}  ·  {mode}", clean(name)));
+            line(&format!("{}  ·  {file}", clean(provider)));
+            line(&format!("Selected by {}", self.model_source));
+            line(&format!("{access}  ·  {change}"));
+        }
+        line(&format!(
+            "Agent · {} · {} context",
             self.agent_label(),
             self.state.settings.window.name()
-        );
-        println!("  {}", self.memory_status());
+        ));
+        if styled {
+            line(&format!("Backup    {}", self.backup_label()));
+            println!("\n  \x1b[1;36mWorkspace\x1b[0m");
+            line(&format!("File      {file}"));
+            if self.state.inputs.is_empty() {
+                line("Checks    none selected · /test PATH");
+            }
+        }
+        line(self.memory_status());
         if self.auto_review {
-            println!("  Auto review · this session");
+            line("Auto review · this session");
         }
         if let Some(path) = self.focus() {
-            println!("  Discussing · {} (read only)", clean(path));
+            line(&format!("Discussing · {} (read only)", clean(path)));
         }
         if self.provider.uses_tunnel() {
-            println!("  AWS router on demand · /route or @auto connects");
+            line("AWS router on demand · /route or @auto connects");
         } else if self.provider.router.is_some() {
-            println!("  External router configured for @auto");
+            line("External router configured for @auto");
         }
-        println!("  Backup {}", self.backup_label());
+        if !styled {
+            line(&format!("Backup {}", self.backup_label()));
+        }
         for detail in self.selection() {
-            println!("{detail}");
+            line(detail.trim_start());
         }
     }
+
+    fn review_label(&self) -> Option<&'static str> {
+        if self.state.review_paused() {
+            return Some("review paused");
+        }
+        self.state.proposal.as_ref().map(|patch| {
+            if patch.validate_base(&self.root).is_err() {
+                "inputs changed"
+            } else if patch.check_failed {
+                "test failed or incomplete"
+            } else if patch.checked.is_empty() {
+                "untested"
+            } else if patch.baseline_passed {
+                "existing checks passed"
+            } else {
+                "test passed"
+            }
+        })
+    }
+
     fn selection(&self) -> Vec<String> {
         let mut lines = Vec::new();
         if let Some(link) = &self.mcp {
@@ -663,16 +769,7 @@ impl Session {
             lines.push(
                 "  Review paused · retry review   ·   show the diff   ·   discard it".to_owned(),
             );
-        } else if let Some(patch) = &self.state.proposal {
-            let status = if patch.check_failed {
-                "test failed or incomplete"
-            } else if patch.checked.is_empty() {
-                "untested"
-            } else if patch.baseline_passed {
-                "existing checks passed"
-            } else {
-                "test passed"
-            };
+        } else if let Some(status) = self.review_label() {
             lines.push(format!(
                 "  Pending edit · {status} · show the diff   ·   discard it"
             ));
@@ -876,6 +973,11 @@ async fn run_desktop(
     }
 }
 
+enum ReviewPrompt {
+    Confirm,
+    Blocked(&'static str),
+}
+
 // Only the next typed answer to our own question can be a bare yes/no.
 // After discussing a patch, require an explicit reference to the edit.
 fn edit_answer(line: &str, just_asked: bool) -> Option<&'static str> {
@@ -973,13 +1075,12 @@ pub async fn run(session: Session, warning: Option<String>) -> Result<()> {
 }
 
 async fn conversation(mut session: Session, warning: Option<String>) -> Result<()> {
+    use crate::workspace::{EditPolicy, edit_policy};
     session.interactive = true;
-    if let Some(mode) = env::var_os("TOTEMCLI_PERMISSIONS") {
-        session.state.settings.ask_edits = match mode.to_str() {
-            Some("ask") => true,
-            Some("auto") => false,
-            _ => anyhow::bail!("Set TOTEMCLI_PERMISSIONS to ask or auto."),
-        };
+    match edit_policy()? {
+        EditPolicy::Ask => session.state.settings.ask_edits = true,
+        EditPolicy::Auto => session.state.settings.ask_edits = false,
+        EditPolicy::Saved | EditPolicy::Preview => {}
     }
     session.load_memory();
     let decorated = totemcli::styled() && totemcli::columns() >= 32;
@@ -1010,7 +1111,8 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
     };
     bind_palette(&mut editor);
     let mut initial = String::new();
-    let mut confirming_edit = false;
+    let mut initial_cursor = None;
+    let mut review_prompt = None;
     let mut desktop = crate::computer::Desktop::default();
     // A nested approval or connection prompt can receive the wake-up signal.
     // Unwind its session instead of blocking again in the outer editor.
@@ -1022,6 +1124,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
                 || session.state.proposal.is_some()
                 || session.state.review_paused();
             helper.status = session.summary(helper.follow_up);
+            helper.review = session.review_label();
             // Menu and file-drop erasures must reach the terminal before
             // rustyline paints the next prompt through its own writer.
             std::io::Write::flush(&mut std::io::stdout())?;
@@ -1030,7 +1133,9 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
             "  ❯ "
         };
         editor.helper().unwrap().palette.reset();
-        let mut raw = match editor.readline_with_initial(prompt, (&initial, "")) {
+        // Preserve the insertion point when a reply ends mid-edit.
+        let sides = initial.split_at(initial_cursor.take().unwrap_or(initial.len()));
+        let mut raw = match editor.readline_with_initial(prompt, sides) {
             Ok(line) if !stopping() => line,
             Ok(_) | Err(ReadlineError::Eof | ReadlineError::Interrupted) => {
                 editor.helper().unwrap().logo.close();
@@ -1044,7 +1149,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
             raw.insert(0, c);
         }
         let pasted = draft.take_paste();
-        let just_asked = std::mem::take(&mut confirming_edit);
+        let last_review = review_prompt.take();
         let mut from_menu = false;
         let helper = editor.helper_mut().unwrap();
         // Very small terminals have no guide and skip the final editor repaint.
@@ -1084,6 +1189,17 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
                 continue;
             }
         }
+        // Searching is always local. Even an exact match needs another
+        // deliberate submission before it can run, including from a paste.
+        if let Some(query) = raw.trim_start().strip_prefix("/?") {
+            initial.clear();
+            if let Some(command) = choice {
+                initial.push_str(command);
+            } else {
+                commands::help(query.trim());
+            }
+            continue;
+        }
         if let Some(command) = choice
             && raw != command
         {
@@ -1115,11 +1231,21 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
             || session.state.review_paused()
             || session.last_applied.is_some()
         {
-            let answer = edit_answer(raw.trim(), just_asked);
+            // A bare response immediately after a blocked review is local.
+            // Never turn a stray yes/no into a model request or discard.
+            let answer = edit_answer(raw.trim(), last_review.is_some());
+            if let Some(ReviewPrompt::Blocked(reason)) = last_review
+                && answer.is_some()
+                && edit_answer(raw.trim(), false).is_none()
+            {
+                println!("{}", status_line(reason, totemcli::columns()));
+                review_prompt = last_review;
+                continue;
+            }
             if pasted && (answer.is_some() || matches!(raw.trim(), "/apply" | "/discard")) {
                 println!("  Pasted reply · Enter to confirm or Esc Esc to clear");
                 initial = raw;
-                confirming_edit = just_asked;
+                review_prompt = last_review;
                 continue;
             }
             if let Some(command) = answer {
@@ -1183,6 +1309,12 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
             continue;
         }
         if action == "/permissions" {
+            if crate::workspace::preview_only() {
+                println!(
+                    "  Preview only · patch writes are locked by TOTEMCLI_PERMISSIONS for this process."
+                );
+                continue;
+            }
             if !attachments.is_empty() {
                 eprintln!("  Image discarded · change permissions separately.");
                 continue;
@@ -1519,7 +1651,9 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
             eprintln!("\n  Interrupted locally. Remote execution may continue.");
         }
         session.images.clear();
-        initial = session.jobs.take_draft();
+        let (saved, cursor) = session.jobs.take_draft();
+        initial = saved;
+        initial_cursor = Some(cursor);
         if desktop_model.is_some_and(|model| model != session.state.model) {
             desktop = crate::computer::Desktop::default();
             eprintln!("  Model changed · desktop detached. Use /computer use APP to reconnect.");
@@ -1568,6 +1702,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
         if matches!(&outcome, Some(Err(error)) if error.is::<crate::summon::MissingTask>()) {
             println!("  What should the agents work on?");
             initial = format!("{line} ");
+            initial_cursor = None;
             continue;
         }
         updates.announce(decorated);
@@ -1584,18 +1719,41 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
                 if session.state.proposal.is_some() && (!had_proposal || action == "/diff") =>
             {
                 let patch = session.state.proposal.as_ref().unwrap();
-                if patch.checked.is_empty() {
-                    println!("  Untested change");
-                } else if patch.baseline_passed {
-                    println!(
-                        "  Existing tests also passed before this change. Check the new behavior."
-                    );
+                let width = totemcli::columns();
+                let blocked = if patch.validate_base(&session.root).is_err() {
+                    Some("Inputs changed · /discard and request a fresh edit.")
+                } else if patch.check_failed {
+                    Some("Test failed or incomplete · retry /check pending or /discard.")
+                } else {
+                    if patch.checked.is_empty() {
+                        println!("  Untested change");
+                    } else if patch.baseline_passed {
+                        println!(
+                            "{}",
+                            status_line(
+                                "Existing tests also passed before this change. Check the new behavior.",
+                                width
+                            )
+                        );
+                    }
+                    crate::workspace::preview_only().then_some("Preview only · /diff or /discard")
+                };
+                if let Some(reason) = blocked {
+                    println!("{}", status_line(reason, width));
+                    review_prompt = Some(ReviewPrompt::Blocked(reason));
+                    continue;
                 }
                 if initial.is_empty() {
-                    println!("  Apply this change?  [y] Yes  [n] No");
-                    confirming_edit = true;
+                    println!(
+                        "{}",
+                        status_line("Apply this change?  [y] Yes  [n] No", width)
+                    );
+                    review_prompt = Some(ReviewPrompt::Confirm);
                 } else {
-                    println!("  Change ready · ask a question or say “apply it”");
+                    println!(
+                        "{}",
+                        status_line("Change ready · ask a question or say “apply it”", width)
+                    );
                 }
             }
             _ => {}

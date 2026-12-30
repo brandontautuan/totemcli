@@ -213,6 +213,9 @@ class Terminal(Preferences, PoolTests, McpTests, NodeTests, BridgeTests, Provide
     cli = CLI
 
     def setUp(self):
+        # Fixtures should be private even on hosts with a collaborative
+        # umask. Explicitly insecure permissions are tested separately.
+        self.addCleanup(os.umask, os.umask(0o077))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name) / "project"
@@ -1042,6 +1045,40 @@ class Terminal(Preferences, PoolTests, McpTests, NodeTests, BridgeTests, Provide
             [call[1]["model"] for call in self.server.calls], ["personal", "coder"]
         )
 
+    def test_shared_profile_requires_private_writes_before_dispatch(self):
+        profile = self.root / "agents.json"
+        for mode in (0o664, 0o602):
+            with self.subTest(mode=oct(mode)):
+                profile.chmod(mode)
+                proc = subprocess.run([self.cli, "hello"], cwd=self.root, env=self.env,
+                                      capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("TOTEMCLI_AGENTS", proc.stderr)
+                self.assertIn("group or other", proc.stderr)
+                self.assertNotIn(str(self.root), proc.stderr)
+                self.assertNotIn("Keep this local", proc.stderr)
+                self.assertEqual(profile.stat().st_mode & 0o777, mode)
+                self.assertEqual(self.server.calls, [])
+        profile.chmod(0o600)
+        self.run_cli("hello")
+        self.assertEqual(len(self.server.calls), 1)
+
+    def test_invalid_agent_config_hides_parser_input_and_refuses_links(self):
+        profile = self.root / "agents.json"
+        profile.write_text('"private-profile-contents"')
+        for reason in ("line 1", "regular settings file"):
+            proc = subprocess.run([self.cli, "hello"], cwd=self.root, env=self.env,
+                                  capture_output=True, text=True, timeout=5)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("TOTEMCLI_AGENTS", proc.stderr)
+            self.assertIn(reason, proc.stderr)
+            self.assertNotIn(str(self.root), proc.stderr)
+            self.assertNotIn("private-profile-contents", proc.stderr)
+            self.assertFalse(self.server.calls)
+            if not profile.is_symlink():
+                target = profile.rename(self.root / "personal.json")
+                profile.symlink_to(target)
+
     def test_renamed_settings_and_agent_limit_keep_private_profile_local(self):
         self.env["TOTEMCLI_BASE_URL"] = self.env["TOTEMCODE_BASE_URL"]
         self.env["TOTEMCODE_BASE_URL"] = "invalid"
@@ -1824,10 +1861,8 @@ print(path.name+" finished")
         ask()
         for text in (b"ok summon agents to review", b"/summon @codex study | @claude review",
                      b"/edit summon agents to fix this"):
-            out = self.wizard(m, b"\x1b[200~" + text + b"\x1b[201~\r", "Pasted agent request")
             repaint = f"\x1b[{4 + len(text)}C\x1b[?2026l"
-            if repaint.encode() not in out.split(b"Pasted agent request")[-1]:
-                self.wizard(m, b"", repaint)
+            self.wizard(m, b"\x1b[200~" + text + b"\x1b[201~\r", "Pasted agent request", then=repaint)
             self.assertFalse(self.server.calls)
             self.wizard(m, b"\x1b\x1b", "\x1b[4C\x1b[?2026l")
         self.assertIn("No parallel jobs", ask("/jobs"))
@@ -3169,6 +3204,11 @@ time.sleep(12)
         self.assertIn("left * right", prompt("/edit fix"))
         self.assertIn("/check pending", prompt("/test checks.py"))
         self.assertIn("Pending diff failed", prompt("/check pending"))
+        shown = prompt("/diff")
+        self.assertNotIn("Apply this change?", shown)
+        self.assertIn("/check pending", shown)
+        self.assertIn("/check pending", prompt("yes"))
+        self.assertEqual(len(self.server.calls), 1)
         self.quit(master, proc)
         master, proc, prompt = self.interactive("--resume", "pending")
         self.assertIn("test failed", prompt())
@@ -3179,6 +3219,9 @@ time.sleep(12)
         original = checks.read_text()
         checks.write_text("import unittest\nunittest.main()\n")
         self.assertIn("No active unittest", prompt("/check pending"))
+        shown = prompt("/diff")
+        self.assertNotIn("Apply this change?", shown)
+        self.assertIn("failed or incomplete", shown)
         self.assertIn("pending test failed", prompt("/apply"))
         checks.write_text(original)
         self.assertIn("Pending diff passed", prompt("/check pending"))
@@ -4013,8 +4056,8 @@ else:
     def test_colored_code_review_and_plain_patches(self):
         del self.env["NO_COLOR"]
         master, proc, prompt = self.interactive("--file", "add.rs", columns=106)
-        # Monochrome chrome uses emphasis only. Color is reserved for code.
-        self.assertNotRegex(prompt(), r"\x1b\[(?:[34][0-9]|9[0-9])m")
+        # Reserve the patch's red and green for the diff itself.
+        self.assertNotRegex(prompt(), r"\x1b\[38;5;(?:114|210)m")
         review = prompt("/edit repair")
         self.assertIn("\x1b[38;5;114madd.rs\x1b[0m", review)
         self.assertIn("\x1b[38;5;114m+1\x1b[0m", review)
@@ -4125,6 +4168,29 @@ else:
         self.assertEqual(json.loads(messages[-1]["content"])["task"], "use 界! please")
         self.assertEqual(len(self.server.calls), 2)
         self.quit(m, proc, b"\x03\x03")
+
+    def test_live_edit_graphemes_before_worker_completion(self):
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        self.server.first_token = threading.Event()
+        self.server.first_token.set()
+        self.server.code = ["sample"]
+        m, proc, prompt = self.interactive(columns=48)
+        prompt()
+        self.wizard(m, b"paced code\r", "sample")
+        line = "A🇵🇹e\u0301👩🏽‍💻Z"
+        self.wizard(m, line.encode(), line)
+        self.wizard(m, b"\x1b[D\x7f", "A🇵🇹e\u0301Z")
+        self.wizard(m, b"\x1b[H\x1b[C\x1b[3~", "Ae\u0301Z")
+        self.wizard(m, b"\x1b[C!", "Ae\u0301!Z")
+        self.server.release.set()
+        self.wizard(m, b"", "\x1b[?2004h")
+        self.assertEqual(len(self.server.calls), 1)
+        os.write(m, b"+\r")
+        self.assertIn("ok ✓", prompt(wait_for="ok ✓"))
+        messages = self.server.calls[-1][1]["messages"]
+        self.assertEqual(json.loads(messages[-1]["content"])["task"], "Ae\u0301!+Z")
+        self.quit(m, proc)
 
     def test_live_typing_paste_spans_worker_completion_without_submitting(self):
         self.env.pop("NO_COLOR")
@@ -4521,6 +4587,235 @@ else:
         self.assertEqual(json.loads(body)["task"], "a normal prompt")
         self.quit(master, proc)
 
+    def test_preview_mode_locks_edit_application_for_this_process(self):
+        self.env["TOTEMCLI_PERMISSIONS"] = "preview"
+        capabilities = json.loads(self.run_cli("--capabilities"))
+        self.assertTrue(capabilities["edits"]["previewOnly"])
+        m, p, ask = self.interactive("--file", "add.rs")
+        self.assertIn("Preview only", ask())
+        result = ask("/edit fix addition")
+        self.assertIn("left + right", result)
+        self.assertNotIn("Apply this change?", result)
+        self.assertIn("Preview only", result)
+        self.assertIn("Untested change", result)
+        self.assertIn("Preview only", ask("y"))
+        for reply in ("yes", "n", "no"):
+            self.assertIn("Preview only", ask(reply))
+        self.assertEqual(len(self.server.calls), 1)
+        for message in ("/apply", "apply it", "/permissions auto", "\x1b[Z/status"):
+            self.assertIn("Preview only", ask(message))
+            self.assertEqual(self.file.read_text(), self.original)
+        self.assertIn("left + right", ask("/diff"))
+        self.assertIn("No pending changes", ask("/discard"))
+        self.assertEqual(len(self.server.calls), 1)
+        self.quit(m, p)
+
+    def test_preview_mode_preserves_recovery_files(self):
+        self.env["TOTEMCLI_PERMISSIONS"] = "preview"
+        inputs = self.interrupted_apply()
+        prior = [p.read_bytes() for p in inputs]
+        self.assertIn("+++ b/src/b.py", self.run_cli("--recover", "diff"))
+        m, p, ask = self.interactive()
+        self.assertIn("Preview only", ask())
+        report = ask("/recover status")
+        self.assertIn("applied · src/a.py", report)
+        self.assertIn("Preview only", report)
+        self.assertNotIn("finish to complete", report)
+        for verb in ("undo", "finish", "keep"):
+            self.run_cli("--recover", verb, success=False)
+            self.assertIn("Preview only", ask("/recover " + verb))
+            self.assertEqual([p.read_bytes() for p in inputs], prior)
+        self.assertFalse(self.server.calls)
+        self.quit(m, p)
+
+    def test_preview_mode_invalid_policy_does_not_authorize_recovery(self):
+        self.assertFalse(json.loads(self.run_cli("--capabilities"))["edits"]["previewOnly"])
+        inputs = self.interrupted_apply()
+        prior = [p.read_bytes() for p in inputs]
+        for mode in ("preview ", "PREVIEW", "", "read"):
+            self.env["TOTEMCLI_PERMISSIONS"] = mode
+            self.run_cli("--capabilities", success=False)
+            self.run_cli("--recover", "finish", success=False)
+            self.assertEqual([p.read_bytes() for p in inputs], prior)
+        self.assertFalse(self.server.calls)
+
+    def test_preview_mode_ignores_toggles_and_keeps_saved_default(self):
+        self.env.update(HOME=str(self.root.parent), TOTEMCLI_PERMISSIONS="auto")
+        m, p, ask = self.interactive()
+        ask()
+        ask("/default")
+        self.quit(m, p)
+        self.env.update(TOTEMCLI_PERMISSIONS="preview", TOTEMCLI_MOTION="off")
+        self.env.pop("NO_COLOR")
+        m, p, ask = self.interactive("--file", "add.rs", columns=86)
+        self.assertIn("Preview only", ask())
+        report = ask("/permissions")
+        self.assertIn("Preview only", report)
+        self.assertNotIn("Write workspace changes", report)
+        self.assertIn("Preview only", ask("\x1b[Z/status"))
+        self.assertIn("Preview only", ask("/edit fix addition"))
+        self.assertEqual(self.file.read_text(), self.original)
+        ask("/discard")
+        ask("/default")
+        self.quit(m, p)
+        del self.env["TOTEMCLI_PERMISSIONS"]
+        m, p, ask = self.interactive(columns=86)
+        self.assertIn("Auto edits", ask())
+        ask("/permissions ask")
+        ask("/default")
+        self.quit(m, p)
+        self.env["TOTEMCLI_PERMISSIONS"] = "preview"
+        m, p, ask = self.interactive(columns=86)
+        self.assertIn("Preview only", ask())
+        ask("/permissions auto")
+        ask("/default")
+        self.quit(m, p)
+        del self.env["TOTEMCLI_PERMISSIONS"]
+        m, p, ask = self.interactive(columns=86)
+        self.assertIn("Ask first", ask())
+        self.quit(m, p)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_changed_guard_and_source_invalidate_pending_status(self):
+        source = self.root / "maths.py"
+        source.write_text("def add(left, right): return left - right\n")
+        (self.root / "check.py").write_text("from maths import add\nassert add(1,2)==3\n")
+        guard = self.root / "private.py"
+        guard.write_text("from maths import add\nassert add(7,4)==11\n")
+        m, p, ask = self.interactive("--file", source.name, "--test", "check.py",
+                                     "--guard", guard.name)
+        ask()
+        ask("/solve fix addition")
+        self.assertIn("Pending edit · test passed", ask("/status"))
+        for path in (guard, source):
+            original = path.read_text()
+            path.write_text(original + "# new input\n")
+            shown = ask("/status")
+            self.assertIn("Pending edit · inputs changed", shown)
+            self.assertNotIn("test passed", shown)
+            self.assertNotIn("Apply this change?", ask("/diff"))
+            self.assertIn("Inputs changed", ask("yes"))
+            self.assertEqual(path.read_text(), original + "# new input\n")
+            path.write_text(original)
+            self.assertIn("Pending edit · test passed", ask("/status"))
+        self.assertEqual(len(self.server.calls), 1)
+        self.quit(m, p)
+
+    def test_small_screen_search_keeps_command_local(self):
+        m, p, ask = self.interactive(columns=29)
+        ask()
+        frame = self.wizard(m, b"/?permissions", "› /permissions")
+        self.assertNotRegex(frame, rb"\x1b\[[0-9;]*m")
+        self.wizard(m, b"\r", "❯ /permissions")
+        self.assertIn("Ask first", ask("\x1b\x1b/status"))
+        self.assertFalse(self.server.calls)
+        self.quit(m, p)
+
+    def test_small_screen_welcome_keeps_policy_and_model_on_screen(self):
+        self.env.pop("TOTEMCODE_ROUTER_URL")
+        self.env.update(TOTEMCLI_PERMISSIONS="preview", TOTEMCODE_MODEL="qwen3:4b-instruct")
+        m, p, ask = self.interactive("--file", "add.rs", columns=20)
+        start = ask()
+        self.assertIn("Preview only  /?", start)
+        self.assertIn("qwen3:4b-instruct", start)
+        for line in start.splitlines():
+            if "\x1b" not in line:
+                self.assertLess(len(line), 20, line)
+        self.assertFalse(self.server.calls)
+        self.quit(m, p)
+
+    def test_preview_only_shortcuts_describe_the_process_policy(self):
+        self.env["TOTEMCLI_PERMISSIONS"] = "preview"
+        self.assertIn("patch writes locked", self.run_cli("--help"))
+        m, p, ask = self.interactive(columns=86)
+        ask()
+        self.assertIn("patch writes locked", ask("/help permissions"))
+        self.assertIn("Disabled in this process", ask("/help apply"))
+        self.assertIn("interrupted edit with status or diff", ask("/help recover"))
+        self.assertIn("Propose changes without writing", ask("/help edit"))
+        guide = ask("/help all")
+        self.assertIn("Preview only", guide)
+        self.assertNotIn("Toggle Auto edits", guide)
+        self.assertNotIn("Write the reviewed changes", guide)
+        self.assertNotIn("finish, undo or keep", guide)
+        self.assertFalse(self.server.calls)
+        self.quit(m, p)
+
+    def test_preview_only_approval_notice_wraps_at_word_boundaries(self):
+        self.env.update(TOTEMCLI_PERMISSIONS="preview")
+        for width in (20, 29, 54):
+            with self.subTest(columns=width):
+                m, p, ask = self.interactive("--file", "add.rs", columns=width)
+                ask()
+                text = ask("/edit fix addition")
+                lines = text.split("Untested change\r\n", 1)[-1].split("\x1b[?2004h", 1)[0].splitlines()
+                self.assertEqual(" ".join(" ".join(lines).split()), "Preview only · /diff or /discard")
+                self.assertTrue(all(len(line)<width for line in lines), lines)
+                self.assertEqual(self.file.read_text(), self.original)
+                self.quit(m, p)
+        self.assertEqual(len(self.server.calls), 3)
+
+    def test_ui_search_is_local_and_requires_a_second_submit(self):
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        master, proc, ask = self.interactive("--file", "add.rs", columns=84)
+        ask()
+        self.wizard(master, b"/?check pending", "1/2")
+        self.wizard(master, b"\r", "❯ /check")
+        self.wizard(master, b"\x1b\x1b", "What should we build?")
+        self.wizard(master, b"/?sessions\t", "❯ /sessions")
+        self.wizard(master, b"\x1b\x1b", "What should we build?")
+        self.wizard(master, b"/?exit\r", "❯ /quit")
+        self.assertIsNone(proc.poll())
+        self.assertIn("Agent · solo", ask("\x1b\x1b/status"))
+        self.assertIn("No matches.", ask("/?zzzynothing"))
+        self.assertIn("/guard PATH", ask("/help regression"))
+        self.assertIn("/help WORD", ask("/help"))
+        self.assertIn("--capabilities", ask("/help all"))
+        self.assertEqual(self.file.read_text(), self.original)
+        self.assertFalse(self.server.calls)
+        self.quit(master, proc)
+
+    def test_ui_pending_diff_and_pasted_search_never_apply(self):
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        master, proc, ask = self.interactive("--file", "add.rs", columns=90)
+        ask()
+        self.assertIn("/diff  Pending · untested", ask("/edit fix addition"))
+        self.assertEqual(len(self.server.calls), 1)
+        self.wizard(master, b"\x1b[200~/?apply\x1b[201~\r", "❯ /apply")
+        self.assertIn("Pending edit · untested", ask("\x1b\x1b/status"))
+        self.assertEqual(self.file.read_text(), self.original)
+        self.assertEqual(len(self.server.calls), 1)
+        self.quit(master, proc)
+
+    def test_ui_plain_palette_and_keyword_navigation(self):
+        master, proc, ask = self.interactive(columns=55)
+        ask()
+        first = self.wizard(master, b"/?clear chat", "› /clear chat")
+        self.assertNotRegex(first, rb"\x1b\[[0-9;]*m")
+        self.wizard(master, b"\x1b[B", "2/")
+        self.wizard(master, b"\x1b[A", "1/")
+        self.wizard(master, b"\t", "❯ /clear chat")
+        self.assertIn("Agent · solo", ask("\x1b\x1b/status"))
+        self.assertFalse(self.server.calls)
+        self.quit(master, proc)
+
+    def test_ui_compact_mode_keeps_scroll_and_shortcuts(self):
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_UI"] = "compact"
+        master, proc, ask = self.interactive(columns=98)
+        start = ask()
+        self.assertIn("TotemCLI", start)
+        self.assertNotIn("\x1b[H", start)
+        self.assertNotIn("\x1b[38;1H", start)
+        self.assertNotIn("⣀⣿⣇⡀", start)
+        self.assertIn("Ask first", start)
+        self.assertIn("Command search", ask("/?zzzynothing"))
+        self.assertIn("Workspace", ask("/status"))
+        self.assertFalse(self.server.calls)
+        self.quit(master, proc)
+
     def test_welcome_spin_on_resize_preserves_draft_and_stops_after_submit(self):
         self.env.pop("NO_COLOR")
         self.env.pop("TOTEMCODE_ROUTER_URL")
@@ -4593,7 +4888,7 @@ else:
         self.assertNotIn(b"\x1b7", redrawn.replace(b"\x1b7\x1b[41;1H", b""))
         self.quit(master, proc, b"\x03\x03")
 
-    def test_motion_opt_out_keeps_the_monochrome_header(self):
+    def test_motion_opt_out_keeps_the_still_header(self):
         self.env.pop("NO_COLOR")
         self.env["TOTEMCLI_MOTION"] = "off"
         master, proc, prompt = self.interactive(columns=160)
@@ -4715,11 +5010,26 @@ else:
         self.assertNotIn("balanced", str(payload))
         self.quit(master, proc)
 
-    def wizard(self, master, send, marker):
-        os.write(master, send)
+    def test_wizard_keeps_redraw_split_after_warning(self):
+        from unittest.mock import patch
+
+        end = b"\x1b[?2026l"
+        repaint = b"\x1b[30C" + end
+        # An earlier redraw must not satisfy the one after the paste warning.
+        chunks = [repaint + b"Pasted agent ", b"request\r\n\x1b[30C", end]
+        with patch.object(select, "select", return_value=([7], [], [])), \
+             patch.object(os, "read", side_effect=chunks):
+            output = self.wizard(7, b"", "Pasted agent request", then=repaint.decode())
+        self.assertEqual(output, b"".join(chunks))
+
+    def wizard(self, master, send, marker, *, then=""):
+        if send:
+            os.write(master, send)
         output = b""
         deadline = time.monotonic() + 4
-        while marker.encode() not in output:
+        first, second = marker.encode(), then.encode()
+        # Keep the partial repaint when a single PTY read includes both markers.
+        while first not in output or (second and second not in output.rpartition(first)[2]):
             self.assertTrue(select.select([master], [], [], max(0, deadline - time.monotonic()))[0], output[-350:])
             chunk = os.read(master, 8192)
             self.assertTrue(chunk, f"Terminal closed before {marker}: {output[-350:]!r}")

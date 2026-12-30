@@ -1,6 +1,7 @@
-//! Monochrome startup and composer. No provider calls or filesystem scans.
+//! Terminal startup and composer. No provider calls or filesystem scans.
 use std::{env, io::IsTerminal};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 pub mod mark;
 
@@ -8,6 +9,11 @@ pub fn styled() -> bool {
     std::io::stdout().is_terminal()
         && env::var_os("NO_COLOR").is_none()
         && env::var("TERM").as_deref() != Ok("dumb")
+}
+
+/// Keep the shell history on screen in split panes and embedded terminals.
+pub fn compact() -> bool {
+    env::var("TOTEMCLI_UI").as_deref() == Ok("compact")
 }
 
 pub fn columns() -> usize {
@@ -34,6 +40,7 @@ pub fn dimensions() -> (usize, usize) {
 pub fn start_page() {
     #[cfg(unix)]
     if styled()
+        && !compact()
         && let Ok(size) = rustix::termios::tcgetwinsize(std::io::stdout())
         && (16..=300).contains(&size.ws_row)
     {
@@ -51,7 +58,7 @@ const MARK: [&str; 7] = [
     "    ⢿⡿⠁",
 ];
 
-const WORD: [&str; 3] = [
+pub const WORD: [&str; 3] = [
     "⣀⣿⣇⡀ ⢀⣀⣀  ⣀⣿⣇⡀ ⢀⣀⣀  ⣀⣀⣀ ⣀⣀",
     "⠛⣿⡟⠃⢰⣿⠛⢻⣷ ⠛⣿⡟⠃⢰⣿⣛⣻⣷ ⣿⡟⢹⣿⠟⢻⣧",
     " ⠿⣷⡆⠈⠿⣶⡾⠏  ⠿⣷⡆⠈⠿⣶⡶⠆ ⣿⡇⢸⣿ ⢸⣿",
@@ -61,19 +68,29 @@ pub fn fit(s: &str, n: usize) -> String {
     if n == 0 {
         return String::new();
     }
+    if s.len() <= n && s.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+        return s.to_owned();
+    }
     let mut text = String::new();
     let mut used = 0;
-    for ch in s.chars().filter(|c| !c.is_control()) {
-        let width = ch.width().unwrap_or(0);
+    let mut last = 0;
+    for cluster in s.graphemes(true) {
+        if cluster.chars().any(char::is_control) {
+            continue;
+        }
+        let width = cluster.width();
         if used + width > n {
-            while used >= n && !text.is_empty() {
-                used -= text.pop().unwrap().width().unwrap_or(0);
+            if used == n {
+                text.truncate(last);
             }
             text.push('…');
             break;
         }
+        if width > 0 {
+            last = text.len();
+        }
         used += width;
-        text.push(ch);
+        text.push_str(cluster);
     }
     text
 }
@@ -146,7 +163,7 @@ pub fn placeholder(status: &str) -> &'static str {
 // The preview and height-only resizes share the editor's empty composer.
 pub fn empty_dock(columns: usize, rows: usize, status: &str) -> String {
     let label = empty_prompt(columns, placeholder(status));
-    let footer = footer(columns, status, shortcuts(columns));
+    let footer = highlight_mode(&footer(columns, status, shortcuts(columns)));
     let top = rows.saturating_sub(3);
     format!("\x1b[{top};1H{DOCK_PROMPT}{DOCK_HINT}{label}\x1b[0m\n{BAR}\x1b[0m\n{footer}")
 }
@@ -154,7 +171,9 @@ pub fn empty_dock(columns: usize, rows: usize, status: &str) -> String {
 pub fn masthead(columns: usize, project: &str) -> String {
     let path = folder(project, columns.saturating_sub(7));
     let version = env!("CARGO_PKG_VERSION");
-    format!("\n  ✦  \x1b[1mTotemCLI\x1b[0m  \x1b[2mv{version}\n     {path}\x1b[0m\n")
+    format!(
+        "\n  \x1b[1;36m✦\x1b[0m  \x1b[1mTotemCLI\x1b[0m  \x1b[2mv{version}\n     {path}\x1b[0m\n"
+    )
 }
 
 pub fn empty_prompt(columns: usize, placeholder: &str) -> String {
@@ -176,8 +195,26 @@ pub fn footer(columns: usize, status: &str, hint: &str) -> String {
     format!("    {label}{}{hint}", " ".repeat(pad))
 }
 
+// Apply color only after measuring terminal cells. Keep the plain label
+// visible for terminals with custom palettes or limited color contrast.
+pub fn highlight_mode(line: &str) -> String {
+    for (label, color) in [
+        ("Ask first", "36"),
+        ("Auto edits", "33"),
+        ("Preview only", "36"),
+    ] {
+        if let Some(rest) = line
+            .strip_prefix("    ")
+            .and_then(|s| s.strip_prefix(label))
+        {
+            return format!("    \x1b[1;{color}m{label}\x1b[0m{rest}");
+        }
+    }
+    line.to_owned()
+}
+
 pub fn welcome(columns: usize) -> String {
-    let rich = styled() && columns >= 32;
+    let rich = styled() && !compact() && columns >= 32;
     let mut text = header(columns, "~/workspace", rich);
     if rich {
         let example = "Codex CLI  ·  solo  ·  balanced  ·  auto backup → Claude Code";
@@ -206,6 +243,40 @@ pub fn welcome(columns: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fit_never_splits_an_emoji_or_a_combining_sequence() {
+        for cluster in ["e\u{301}", "👩🏾‍💻", "🇺🇸", "👨‍👩‍👧‍👦", "🧑🏾‍🎨", "🏳️‍🌈", "⚙️"]
+        {
+            let width = cluster.width();
+            assert_eq!(fit(cluster, width), cluster);
+            let label = format!("{cluster}abc");
+            assert_eq!(fit(&label, width + 1), format!("{cluster}…"));
+            assert_eq!(fit(&label, width), "…");
+            for room in 0..=8 {
+                let s = fit(&label, room);
+                assert!(s.width() <= room);
+                assert!(s.is_empty() || s == "…" || s.starts_with(cluster));
+            }
+        }
+        assert_eq!(fit("a\tb\rc\nd\x1be", 5), "abcde");
+    }
+
+    #[test]
+    fn mode_colors_keep_the_permission_name_visible() {
+        for (name, color) in [
+            ("Ask first", "36"),
+            ("Auto edits", "33"),
+            ("Preview only", "36"),
+        ] {
+            let line = format!("    {name} · /help");
+            assert_eq!(
+                super::highlight_mode(&line),
+                format!("    \x1b[1;{color}m{name}\x1b[0m · /help")
+            );
+        }
+        assert_eq!(super::highlight_mode("Ask first"), "Ask first");
+    }
 
     #[test]
     fn header_and_composer_fit_a_resized_terminal() {

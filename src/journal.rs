@@ -330,26 +330,51 @@ pub(crate) fn personal_file(path: &Path) -> Result<Option<Vec<u8>>> {
     if !path.try_exists()? {
         return Ok(None);
     }
+    let file = settings_reader(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let meta = path.symlink_metadata()?;
+        let meta = file.metadata()?;
         ensure!(
-            meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o022 == 0,
-            "Expected an owner-controlled configuration file."
+            meta.uid() == rustix::process::geteuid().as_raw(),
+            "Use a configuration file owned by your account."
+        );
+        ensure!(
+            meta.mode() & 0o022 == 0,
+            "Remove group or other write access after reviewing the configuration file."
         );
     }
-    read_bounded(path, 8 * 1024 * 1024).map(Some)
+    read_bytes(file, 8 * 1024 * 1024).map(Some)
+}
+
+// Check permissions and size on the same open file that supplies the bytes.
+fn settings_reader(path: &Path) -> Result<File> {
+    ensure!(
+        path.symlink_metadata()?.is_file(),
+        "Use a regular settings file directly, without a symbolic link."
+    );
+    let mut options = File::options();
+    #[cfg(unix)]
+    {
+        use nix::libc::{O_NOCTTY, O_NOFOLLOW, O_NONBLOCK};
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
+    }
+    Ok(options.read(true).open(path)?)
 }
 
 pub(crate) fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let meta = path.symlink_metadata()?;
+    read_bytes(settings_reader(path)?, limit)
+}
+
+fn read_bytes(file: File, limit: u64) -> Result<Vec<u8>> {
+    let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.len() <= limit,
         "Invalid or oversized settings file"
     );
     let mut data = Vec::with_capacity(meta.len() as usize);
-    File::open(path)?.take(limit + 1).read_to_end(&mut data)?;
+    file.take(limit + 1).read_to_end(&mut data)?;
     ensure!(
         data.len() as u64 <= limit,
         "Settings file exceeds size limit"

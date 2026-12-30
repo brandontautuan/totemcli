@@ -1,5 +1,6 @@
 //! The welcome screen owns the viewport only until the first submission.
 //! The editor owns the draft throughout, including across terminal resizes.
+use super::start::Start;
 use rustyline::{Cmd, ConditionalEventHandler, Event, EventContext, KeyCode, RepeatCount};
 use std::{
     cell::Cell,
@@ -136,6 +137,8 @@ fn animations() -> impl Iterator<Item = Animation> {
 #[derive(Default)]
 struct State {
     project: String,
+    launch: Start,
+    shortcuts: bool,
     details: Vec<String>,
     updates: super::update::Updates,
     active: bool,
@@ -165,6 +168,7 @@ impl State {
     fn spin(&mut self, mark: Mark, details: usize, status: &str) {
         let (cols, mut rows) = self.size;
         let header = self.page(cols);
+        let launch = self.launch;
         let releases = self.updates.clone();
         let status = status.to_owned();
         let (cancel, rx) = mpsc::channel();
@@ -202,6 +206,9 @@ impl State {
                             if let Some(m) = mark {
                                 update.push_str(&m.still());
                                 update.push_str(&m.wordmark());
+                                launch.row(&mut update, cols, m.bottom(), rows - 3);
+                            } else {
+                                launch.paint(&mut update, cols, 4 + details, rows - 3);
                             }
                             update.push_str(&totemcli::empty_dock(cols, rows, &status));
                             write!(update, "\x1b[{};5H", rows - 2).unwrap();
@@ -272,7 +279,7 @@ impl State {
             self.release();
             self.size = size;
         }
-        if cols < 32 || !(16..=300).contains(&rows) || needed >= rows {
+        if cols < 32 || !(16..=300).contains(&rows) || needed >= rows || totemcli::compact() {
             self.release();
             return false;
         }
@@ -324,10 +331,15 @@ impl Logo {
         project: String,
         details: Vec<String>,
         updates: super::update::Updates,
+        launch: Start,
     ) -> Self {
         let (cols, rows) = dimensions();
-        if !decorated || !(16..=300).contains(&rows) {
-            println!("{}", totemcli::header(cols, &project, decorated));
+        if !decorated || !(16..=300).contains(&rows) || totemcli::compact() {
+            if decorated && cols >= 32 {
+                print!("{}", totemcli::masthead(cols, &project));
+            } else {
+                println!("{}", totemcli::header(cols, &project, false));
+            }
             updates.announce(decorated);
             for line in details {
                 println!("{line}");
@@ -336,6 +348,8 @@ impl Logo {
         }
         Self(Arc::new(Mutex::new(State {
             project,
+            launch,
+            shortcuts: false,
             details,
             updates,
             active: true,
@@ -428,7 +442,9 @@ impl Logo {
         if changed || !line.is_empty() || overlay > 0 || mark.is_none() {
             state.stop();
         }
-        if changed || mark != state.mark {
+        let shortcuts = line.is_empty() && overlay == 0;
+        let was_visible = std::mem::replace(&mut state.shortcuts, shortcuts);
+        if changed || mark != state.mark || (shortcuts && !was_visible) {
             let prev = state.size.1;
             state.size = size;
             state.mark = mark;
@@ -438,14 +454,30 @@ impl Logo {
             if let Some(mark) = mark {
                 page.push_str(&mark.still());
                 page.push_str(&mark.wordmark());
+                if shortcuts {
+                    state.launch.row(&mut page, cols, mark.bottom(), dock);
+                }
+            } else if shortcuts {
+                state.launch.paint(&mut page, cols, 4 + details, dock);
             }
             state.pending = page;
             state.overlay = 0;
-        } else if moving
-            && state.spin.is_none()
-            && let Some(mark) = mark
-        {
-            state.pending = mark.still();
+        } else {
+            if moving
+                && state.spin.is_none()
+                && let Some(mark) = mark
+            {
+                state.pending = mark.still();
+            }
+            if was_visible && !shortcuts {
+                Start::erase(
+                    &mut state.pending,
+                    cols,
+                    4 + details,
+                    rows.saturating_sub(3),
+                    mark.map(Mark::bottom),
+                );
+            }
         }
         // Short windows can lose the artwork while a guide is open.
         // Keep the caret in place and restore the artwork on dismiss.

@@ -88,7 +88,13 @@ Type your task. TotemCLI uses your configured or saved model. Otherwise it looks
 
 **Automatic backup is on for fresh interactive setups.** With both CLIs installed, the line below the prompt shows which account can take over on a usage limit. Sign in to each CLI you want to use. A handoff shares the task and selected inputs with that provider and can incur charges. Use `/backup off` before your first request to stay on one account, then `/default` to remember that choice.
 
-Open `/settings` to change edit permissions, the model, routing, context budget or backup. Use ↑ and ↓ and Enter, or type the item's number and press Enter. Use `/default` to save your choices. Press `/` to open the command menu immediately. Type to filter, move with ↑ or ↓, then use Tab to fill the draft or Enter to open a menu. Commands that change state need the full command before they run. Use `/help` for the full list or `NO_COLOR=1` for plain output.
+Open `/settings` to change edit permissions, the model, routing, context budget or backup. Use ↑ and ↓ and Enter, or type the item's number and press Enter. Use `/default` to save your choices. Press `/` to open the command menu immediately. Type to filter, move with ↑ or ↓, then use Tab to fill the draft or Enter to open a menu. Commands that change state need the full command before they run. Use `/help` for commands grouped by task, `/help WORD` for matching descriptions or `/help all` for the full reference.
+
+Command search, compact mode and the preview lock below require a [source build](#install-with-rust). GitHub v0.6.0 predates them. Check for `"previewOnly"` under `edits` in `totemcli --capabilities` before relying on the lock.
+
+**Search by intent.** Type `/?` followed by a few words, such as `/?pending check` or `/?attach source`. The menu searches command names, descriptions and common terms locally. Use ↑ or ↓ to choose a result. Tab or Enter fills in its command without running it. Add arguments as needed, then press Enter to run it. Press Esc twice to clear the draft. This search does not read files or call a model.
+
+**Small terminals.** The welcome area adapts to the available rows and selected files. Set `TOTEMCLI_UI=compact` for a short header and inline prompt that leaves the previous shell output visible. Use `TOTEMCLI_MOTION=off` to keep the full layout still or `NO_COLOR=1` for plain output. The edit policy is always labeled in text when a model is active. Cyan marks Ask first and amber marks Auto edits in a typical color scheme. A pending edit shows its check state and `/diff` at the empty prompt. Inspect the session with `/status` before accepting changes.
 
 The new command reads existing `~/.totemcode` preferences and sessions. `TOTEMCLI_*` settings take priority over legacy `TOTEMCODE_*` names. Keep an endpoint and its key under the same prefix. A new endpoint never inherits a key from the old prefix. A legacy router URL combined with only a new router key stops with a configuration error.
 
@@ -103,7 +109,11 @@ The new command reads existing `~/.totemcode` preferences and sessions. `TOTEMCL
 
 Use `/default` to save the mode with your current model setup. To start in review mode across setups, run `TOTEMCLI_PERMISSIONS=ask totem`. In the live follow-up editor you can switch to **Ask first** before a worker finishes. Switching back to Auto only grants permission for new requests. A pending, recovered or manually selected patch still needs approval. Use `/diff` for a pending patch or the last written change in this chat.
 
-Both modes reject stale inputs, failed checks and blocked reviews. If `/edit` skips a selected test or guard, the patch stays pending so you can run `/check pending`. One-shot `--edit` and `--solve` print proposals. The edit switch leaves desktop controls, MCP approvals and the restrictions on native workers unchanged.
+Both modes reject stale inputs, failed checks and blocked reviews. If `/edit` skips a selected test or guard, the patch stays pending so you can run `/check pending`. A change to a source file or a previously checked input invalidates the displayed verdict on the next review. One-shot `--edit` and `--solve` print proposals.
+
+**Preview only** is a process-wide lock in this source build. Launch `TOTEMCLI_PERMISSIONS=preview totemcli` to review proposals and run checks without allowing TotemCLI to apply a patch. You can inspect `/diff` and `/recover diff`. Applying, finishing, undoing and removing recovery copies are disabled. Shift+Tab and `/permissions auto` cannot lift the lock. Saving settings with `/default` keeps the underlying Ask or Auto choice for your next ordinary session.
+
+This setting controls TotemCLI's own patch and recovery operations. It does not isolate the process or block session storage, model requests, external workers, MCP tools or desktop actions. Review those permissions separately.
 
 For a single proposal, try `/edit fix the add function, ask me first`. TotemCLI recognizes phrases such as “dry run”, “let me review it first” and “don’t make any changes” locally. Natural language can be ambiguous. To require approval on every edit, set `/permissions ask` and save it with `/default`.
 
