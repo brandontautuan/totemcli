@@ -20,6 +20,7 @@ import unittest
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 import project
 from bridge_cases import BridgeTests
@@ -285,6 +286,37 @@ class Terminal(Preferences, PoolTests, McpTests, NodeTests, BridgeTests, Provide
         )
         self.assertEqual(proc.returncode == 0, success, proc.stderr)
         return proc.stdout
+
+    @unittest.skipIf("TC_TEST_CLI" in os.environ, "places its own copy of the native binary")
+    def test_update_never_suggests_an_older_npm_release(self):
+        self.env.pop("TOTEMCLI_NO_UPDATE_CHECK")
+        home = self.root.parent
+        self.env["HOME"] = str(home)
+        directory = home / ".totemcode"
+        directory.mkdir(mode=0o700)
+        version = self.run_cli("--version").split()[1]
+        for folder, hint in (
+            ("lib/node_modules/totemcli/bin/linux-x64", "releases/latest"),
+            ("app/node_modules/totemcli/bin/linux-x64", "releases/latest"),
+            (".npm/_npx/cached/node_modules/totemcli/bin/linux-x64", "releases/latest"),
+            # Cargo builds from GitHub, so its command cannot fetch the npm version.
+            (".cargo/bin", "cargo install --locked --git"),
+        ):
+            with self.subTest(folder=folder):
+                (directory / "release-status").write_text(json.dumps(
+                    {"checked": int(time.time()), "installed": version, "latest": "0.0.1"}))
+                installed = home / folder / "totemcli"
+                installed.parent.mkdir(parents=True)
+                shutil.copy2(CLI, installed)
+                with mock.patch.dict(globals(), CLI=installed):
+                    m, p, ask = self.interactive()
+                    self.assertNotIn("/update", ask())
+                    reply = ask("/update")
+                    self.quit(m, p)
+                self.assertNotIn("totemcli@latest", reply)
+                self.assertNotIn("up to date", reply)
+                self.assertIn(f"TotemCLI v{version} · newer than npm (v0.0.1)", reply)
+                self.assertIn(hint, reply)
 
     def test_update_notice_is_local_and_respects_plain_output(self):
         self.env.pop("TOTEMCLI_NO_UPDATE_CHECK")
