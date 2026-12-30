@@ -1321,10 +1321,8 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
                 let rows = 2 + (4 + raw.width()) / totemcli::columns().max(1);
                 print!("\x1b[{rows}A\r\x1b[J");
             }
-            let path = dropped.or_else(|| {
-                (action == "/image")
-                    .then(|| arg.trim_matches(['\'', '"']).replace("\\ ", " ").into())
-            });
+            let path =
+                dropped.or_else(|| (action == "/image").then(|| images::unescape(arg).into()));
             match draft.attach(path.as_deref()) {
                 Ok(label) => initial = label,
                 Err(e) => eprintln!("  ! {e}"),
