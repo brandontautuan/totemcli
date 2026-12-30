@@ -108,8 +108,8 @@ impl State {
             .enumerate()
             .filter(|(_, path)| {
                 task.split_whitespace().any(|w| {
-                    w.trim_matches(['`', '"', '\'', ',', '!', '?', '(', ')'])
-                        .trim_end_matches('.')
+                    w.trim_start_matches(['`', '"', '\'', '('])
+                        .trim_end_matches(['`', '"', '\'', ',', '!', '?', ')', '.', ':', ';'])
                         .trim_start_matches("./")
                         == path.trim_start_matches("./")
                 })
@@ -437,5 +437,22 @@ impl Session {
                 show(&m.agent, Some(m));
             }
         }
+    }
+}
+
+#[test]
+fn file_mentions_ignore_surrounding_punctuation() {
+    let state = State {
+        file: Some("src/main.rs".into()),
+        ..State::default()
+    };
+    for task in [
+        "Fix `src/main.rs`.",
+        "Fix it (src/main.rs).",
+        "Fix \"src/main.rs\".",
+        "In src/main.rs: fix it",
+        "Read src/main.rs; then fix it",
+    ] {
+        assert_eq!(state.file_mask(task), 1, "{task}");
     }
 }
