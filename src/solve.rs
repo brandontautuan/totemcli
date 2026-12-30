@@ -751,6 +751,21 @@ impl Session {
                 Ok(change) => change,
                 Err(mut choices) => {
                     job.validate()?;
+                    // Two diffs are hard to choose between. Show one input that
+                    // separates them. The choice stays with the user.
+                    if let [(one, a), (two, b)] = choices.as_slice()
+                        && !self.state.pytest
+                        && let Ok(Some(found)) = verify::differ::between(
+                            &a.revised(),
+                            &b.revised(),
+                            &job.tests[..self.state.inputs.len()],
+                        )
+                        .await
+                    {
+                        for line in found.lines(one, two) {
+                            eprintln!("  {line}");
+                        }
+                    }
                     let message = if choices.len() == 2 {
                         "Different patches passed the same checks. No winner. Add --guard PATH or pin a worker."
                     } else {

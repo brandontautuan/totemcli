@@ -17,6 +17,8 @@ use tokio::{
 mod cargo_check;
 #[path = "verify_container.rs"]
 mod container;
+#[path = "differ.rs"]
+pub mod differ;
 
 pub struct Check {
     pub passed: bool,
@@ -638,6 +640,69 @@ async fn check(sources: &[Source], inputs: &[Source]) -> Result<Check> {
         .with_context(|| format!("Test exceeded {} seconds", CHECK_LIMIT.as_secs()))?
 }
 
+// Copy the selected files into `dir`, a folder inside the private `work` folder.
+fn stage<'a>(
+    work: &Path,
+    dir: &Path,
+    files: impl Iterator<Item = &'a Source>,
+    container: bool,
+) -> Result<()> {
+    for input in files {
+        let path = dir.join(&input.path);
+        ensure!(
+            Path::new(&input.path)
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_))),
+            "Invalid check path"
+        );
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::File::create_new(&path)
+            .context("Duplicate test, input or source file")?
+            .write_all(input.text.as_bytes())?;
+        #[cfg(unix)]
+        if container {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
+            for parent in path
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| dir.starts_with(work))
+            {
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o755))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// Python inside the verifier sandbox, before any script or arguments.
+async fn python(work: &Path, image: Option<&str>) -> Result<Command> {
+    if let Some(id) = image {
+        return container::command(work, id, "python3");
+    }
+    let mut py = executable("python3")?.canonicalize()?;
+    if py == Path::new("/usr/bin/python3") {
+        py = tool_path("/usr/bin/xcrun", &["--find", "python3"], work)
+            .await?
+            .canonicalize()?;
+        ensure!(
+            py != Path::new("/usr/bin/python3"),
+            "Check setup failed. Install Python or select an Xcode toolchain."
+        );
+    }
+    let runtime = py
+        .parent()
+        .and_then(Path::parent)
+        .context("Invalid Python path")?;
+    ensure!(
+        runtime.parent().is_some(),
+        "Python must have a dedicated install prefix"
+    );
+    let framework = runtime.join("Resources/Python.app/Contents/MacOS/Python");
+    let program = if framework.is_file() { &framework } else { &py };
+    Ok(isolated(work, program, runtime, None))
+}
+
 async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Check> {
     let test = inputs.first().context("Specify a test entry point")?;
     let image = container::image()?;
@@ -663,31 +728,7 @@ async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Chec
         fs::create_dir(&work)?;
     }
     fs::create_dir(work.join(".build"))?;
-    for input in inputs.iter().chain(sources) {
-        let path = work.join(&input.path);
-        ensure!(
-            Path::new(&input.path)
-                .components()
-                .all(|part| matches!(part, std::path::Component::Normal(_))),
-            "Invalid check path"
-        );
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::File::create_new(&path)
-            .context("Duplicate test, input or source file")?
-            .write_all(input.text.as_bytes())?;
-        #[cfg(unix)]
-        if image.is_some() {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
-            for parent in path
-                .ancestors()
-                .skip(1)
-                .take_while(|dir| dir.starts_with(&work))
-            {
-                fs::set_permissions(parent, fs::Permissions::from_mode(0o755))?;
-            }
-        }
-    }
+    stage(&work, &work, inputs.iter().chain(sources), image.is_some())?;
     let root = if image.is_some() {
         Path::new("/checks")
     } else {
@@ -710,35 +751,7 @@ async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Chec
     }
     if test.path.ends_with(".py") {
         let marker = challenge()?;
-        if let Some(id) = image {
-            let mut cmd = container::command(&work, &id, "python3")?;
-            cmd.args(["-I", "-S", "-B", "-c", include_str!("check.py")])
-                .arg(entry);
-            let mut checked = capture(&mut cmd, 1, Proof::Python(&marker, false)).await?;
-            checked.output = checked.output.replace("/checks/", "");
-            return Ok(checked);
-        }
-        let mut py = executable("python3")?.canonicalize()?;
-        if py == Path::new("/usr/bin/python3") {
-            py = tool_path("/usr/bin/xcrun", &["--find", "python3"], &work)
-                .await?
-                .canonicalize()?;
-            ensure!(
-                py != Path::new("/usr/bin/python3"),
-                "Check setup failed. Install Python or select an Xcode toolchain."
-            );
-        }
-        let runtime = py
-            .parent()
-            .and_then(Path::parent)
-            .context("Invalid Python path")?;
-        ensure!(
-            runtime.parent().is_some(),
-            "Python must have a dedicated install prefix"
-        );
-        let framework = runtime.join("Resources/Python.app/Contents/MacOS/Python");
-        let program = if framework.is_file() { &framework } else { &py };
-        let mut cmd = isolated(&work, program, runtime, None);
+        let mut cmd = python(&work, image.as_deref()).await?;
         let script = if pytest {
             fs::write(work.join(".build/empty.ini"), "[pytest]\n")?;
             cmd.env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1");
@@ -748,7 +761,7 @@ async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Chec
         };
         cmd.args(["-I", "-S", "-B", "-c", script]).arg(entry);
         let mut checked = capture(&mut cmd, 1, Proof::Python(&marker, pytest)).await?;
-        checked.output = checked.output.replace(&format!("{}/", work.display()), "");
+        checked.output = checked.output.replace(&format!("{}/", root.display()), "");
         return Ok(checked);
     }
     if test.path.ends_with(".rs") || test.path == "Cargo.toml" {

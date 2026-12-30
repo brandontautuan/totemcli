@@ -211,6 +211,16 @@ Use a named session when requesting competing proposals. If two workers produce 
 "$TC" --resume compare1 --pick first > first.patch
 ```
 
+When both patches pass a plain Python check, Totem looks for an input that separates them. It takes the calls your check makes, varies their arguments and runs both versions in the same isolated verifier:
+
+```text
+They disagree on gap(6, 1)
+@first returns -5 · @second returns 5
+Add the right answer to your check, then run it again.
+```
+
+This goes to stderr. It is a hint, never a verdict, and no worker sees it. It covers top-level functions called with plain values, up to 200 inputs in about three seconds. Local guards are not used. "Only on unusual input" means zero, negative or empty values that your check never uses. "Same results" means no difference was found on those inputs, not that the patches are equivalent.
+
 Divergent results deliberately exit without choosing a winner. `--candidates` returns rows with `agentId`, `verified`, `stale` and `diff`. `--pick` exports a current diff without selecting it for automatic application. In a terminal, `/pick` lists choices, `/pick NAME` selects a proposal and `/apply` writes it after checking the original inputs. Private checkpoints are local plaintext. They can contain source, tests and guards. Keep them private and use this build to resume saved alternatives.
 
 See [the testing guide](testing.md#integration-and-compatibility-checks) to reproduce client and provider checks.
