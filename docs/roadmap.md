@@ -4,7 +4,7 @@ A routine task should use a single model. Extra calls should answer a specific q
 
 ## Current scope
 
-- The native macOS verifier covers standalone Python scripts, `unittest`, scoped pytest, `node:test` on Node.js 24+, Rust test roots and self-contained offline Cargo packages. A [pinned Docker image](integrations.md#use-a-local-container) supports Python scripts, unittest and Node on Linux and macOS. The [project fixture](../tests/project.py) exercises a two-module repair. Dependency-heavy builds and custom runners require separate isolation and compatibility tests.
+- The native verifier on macOS and [Linux](integrations.md#native-checks-on-linux) covers standalone Python scripts, `unittest`, scoped pytest, `node:test` on Node.js 24+, Rust test roots and self-contained offline Cargo packages. A [pinned Docker image](integrations.md#use-a-local-container) supports Python scripts, unittest and Node on Linux and macOS. The [project fixture](../tests/project.py) exercises a two-module repair. Dependency-heavy builds and custom runners require separate isolation and compatibility tests.
 - [JSON, MCP and ACP](integrations.md) share file selection, patch validation and verification. Use the [integration checks](testing.md#integration-and-compatibility-checks) to tell a connection from a successful repair. The [public history suite](../tests/public_history.py) replays four changes using pinned source and independent tests.
 - [Recovery](../README.md#interrupted-multi-file-writes) records the state of a multi-file apply. A macOS test interrupts a disposable CLI during replacement. This tests a process crash. A power loss or storage failure can have different effects.
 - The [terminal suite](../tests/terminal.py) checks delayed first tokens, cancellation of native launchers and their workers, unfinished streams and named session recovery.
@@ -93,7 +93,7 @@ The [live comparison](../tests/compare.py) used six synthetic single-file Python
 
 TotemCLI received the selected file and check directly, ran isolated verification and returned a patch that the benchmark applied. Direct Codex used workspace tools to inspect, edit and test each fixture. The order alternated by task. Timing excluded the final held-out grading step. The small sample and different workflows limit what these times can tell us about other projects. No cost data was collected.
 
-To run the current two-way comparison on macOS, use a signed-in Codex CLI and run the following from the repository root. **This runs 12 live tasks and may incur charges.**
+To run the current two-way comparison on macOS or [Linux with bubblewrap](integrations.md#native-checks-on-linux), use a signed-in Codex CLI and run the following from the repository root. **This runs 12 live tasks and may incur charges.**
 
 ```sh
 cargo build --release --locked

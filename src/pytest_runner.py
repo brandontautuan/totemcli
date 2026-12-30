@@ -72,6 +72,9 @@ def _main():
 
     # Add only this interpreter's own packages. Do not execute .pth files.
     sys.path.append(sysconfig.get_path("purelib"))
+    # Debian and Ubuntu keep their packaged pytest in a separate folder.
+    if "deb_system" in sysconfig.get_scheme_names():
+        sys.path.append(sysconfig.get_path("purelib", "deb_system"))
     try:
         import pytest
     except ImportError:

@@ -12,6 +12,8 @@ import sys
 import tempfile
 import time
 
+from sandbox import NATIVE
+
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "target/release/totemcli"
@@ -202,7 +204,7 @@ def run(case, kind, cli, model, *, grade_cli=None):
         baseline = call(check, root, clean)
         if baseline.returncode == 0 or "Failed checks.py" not in baseline.stderr:
             raise RuntimeError(
-                f"Expected a runnable, failing regression in {name}. Check the macOS verifier."
+                f"Expected a runnable, failing regression in {name}. Check the native verifier."
             )
         env = environment(routed)
         worker = "codex:" + model if model else "codex"
@@ -346,8 +348,8 @@ def main():
             parser.error("Use --routing-only on its own with --live.")
         route_only(cli)
         return
-    if sys.platform != "darwin":
-        parser.error("End-to-end grading requires the macOS verifier.")
+    if not NATIVE:
+        parser.error("End-to-end grading requires the native verifier on macOS or Linux.")
     # Exercise the router before incurring any control runs, then rotate order.
     arms = (
         ["totemcli", "specialist", "team", "race"]

@@ -5,6 +5,8 @@ import subprocess
 import sys
 import unittest
 
+from sandbox import NATIVE
+
 
 def events(*rows):
     return "".join("event: " + row["type"] + "\r\ndata: " + json.dumps(row, ensure_ascii=False)
@@ -152,7 +154,7 @@ class ProviderTests:
             self.assertEqual(proc.stdout, "")
             self.assertEqual(self.file.read_text(), self.original)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_wire_output_cutoff_discards_partial_code_and_uses_only_remaining_attempt(self):
         path = self.root / "maths.py"
         original = "def add(x,y):\n    return x-y\n"
@@ -194,8 +196,8 @@ class ProviderTests:
             self.run_cli("--model", prefix, "hello", success=False)
         self.assertEqual(self.server.calls, [])
 
-    @unittest.skipUnless(sys.platform == "darwin" and os.getenv("TC_SLOW_TESTS") == "1",
-                         "macOS verifier deadlines")
+    @unittest.skipUnless(NATIVE and os.getenv("TC_SLOW_TESTS") == "1",
+                         "native verifier deadlines")
     def test_visible_candidate_deadline_is_repairable_and_guard_deadline_is_private(self):
         path = self.root / "maths.py"
         original = "def add(x,y):\n    return x-y\n"

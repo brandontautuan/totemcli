@@ -17,6 +17,11 @@ use tokio::{
 mod cargo_check;
 #[path = "verify_container.rs"]
 mod container;
+#[cfg(target_os = "linux")]
+#[path = "verify_linux.rs"]
+pub(crate) mod linux;
+#[cfg(target_os = "linux")]
+use linux::{isolated, isolated_node};
 
 pub struct Check {
     pub passed: bool,
@@ -251,10 +256,14 @@ fn refuse_unverifiable_rust(sources: &[Source]) -> Result<()> {
     for source in sources.iter().filter(|s| s.path.ends_with(".rs")) {
         let words = rust_idents(&source.text);
         let build_script = Path::new(&source.path).file_name() == Some("build.rs".as_ref());
-        if let Some(word) = words
-            .iter()
-            .find(|w| REFUSED.contains(w) || (build_script && **w == "Command"))
-        {
+        if let Some(word) = words.iter().find(|w| {
+            REFUSED.contains(w)
+                    || (build_script && **w == "Command")
+                    // The macOS profile refuses every other program. On Linux
+                    // new processes are refused, but a test could still be
+                    // replaced by a program that prints a passing summary.
+                    || (cfg!(target_os = "linux") && **w == "exec")
+        }) {
             bail!(
                 "Verification refused. {} uses `{word}`, which checked Rust code could use to fake a passing result or read other processes. Run its tests outside TotemCLI.",
                 source.path
@@ -289,6 +298,7 @@ async fn tool_path(tool: &str, args: &[&str], cwd: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+#[cfg(not(target_os = "linux"))]
 const RULES: &str = r#"
 (version 1)
 (deny default)
@@ -305,6 +315,7 @@ const RULES: &str = r#"
     (literal "/dev/null") (literal "/dev/urandom"))
 (allow file-write* (literal "/dev/null"))
 "#;
+#[cfg(not(target_os = "linux"))]
 const COMPILER: &str = r#"
 (allow process-fork process-exec file-read-metadata sysctl-read)
 (deny sysctl-read (sysctl-name-prefix "kern.proc."))
@@ -314,6 +325,7 @@ const COMPILER: &str = r#"
 (deny process-exec (subpath (param "WORK")))
 "#;
 
+#[cfg(not(target_os = "linux"))]
 fn sandbox(work: &Path, program: &Path, runtime: &Path) -> Command {
     let build = work.join(".build");
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
@@ -336,7 +348,13 @@ fn sandbox(work: &Path, program: &Path, runtime: &Path) -> Command {
     cmd
 }
 
-fn isolated(work: &Path, program: &Path, runtime: &Path, compiler: Option<&Path>) -> Command {
+#[cfg(not(target_os = "linux"))]
+fn isolated(
+    work: &Path,
+    program: &Path,
+    runtime: &Path,
+    compiler: Option<&Path>,
+) -> Result<Command> {
     let mut cmd = sandbox(work, program, runtime);
     let rules = if let Some(clang) = compiler {
         // Hosted macOS runners use versioned Xcode bundles. Scope compiler
@@ -353,9 +371,10 @@ fn isolated(work: &Path, program: &Path, runtime: &Path, compiler: Option<&Path>
         RULES.to_string()
     };
     cmd.arg("-p").arg(rules).arg(program);
-    cmd
+    Ok(cmd)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn isolated_node(work: &Path) -> Result<Command> {
     let program = executable("node")?.canonicalize()?;
     let mut cmd = sandbox(work, &program, &program);
@@ -447,12 +466,13 @@ async fn capture(cmd: &mut Command, fail_code: i32, proof: Proof<'_>) -> Result<
     if let Proof::Python(marker, _) | Proof::Node(marker) = proof {
         // Consume the challenge before loading any selected files. Never put it
         // in the command line, environment, source tree or test diagnostics.
-        child
-            .stdin
-            .take()
-            .context("Missing check input")?
-            .write_all(marker.as_bytes())
-            .await?;
+        let mut stdin = child.stdin.take().context("Missing check input")?;
+        match stdin.write_all(marker.as_bytes()).await {
+            // A sandbox that could not start explains why on stderr. Without
+            // the marker, nothing below can report a pass.
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+            written => written?,
+        }
     }
     async fn read(pipe: impl tokio::io::AsyncRead + Unpin) -> Result<String> {
         let mut buf = Vec::new();
@@ -537,6 +557,12 @@ async fn capture(cmd: &mut Command, fail_code: i32, proof: Proof<'_>) -> Result<
                     "dyld[",
                     "PermissionError:",
                     "Operation not permitted",
+                    "Read-only file system",
+                    // The Linux sandbox has an empty network. Match the system
+                    // error, since a test can raise the same exception itself.
+                    "ConnectionRefusedError: [Errno 111]",
+                    "OSError: [Errno 101]",
+                    "socket.gaierror: [Errno",
                     "attempted relative import",
                     "No usable temporary directory",
                 ]
@@ -558,11 +584,21 @@ async fn capture(cmd: &mut Command, fail_code: i32, proof: Proof<'_>) -> Result<
         format!("{stdout}{stderr}")
     };
     ensure!(
-        !output.starts_with("sandbox-exec:")
+        !["sandbox-exec:", "bwrap:"]
+            .iter()
+            .any(|tool| output.starts_with(tool))
             && (status.success() || status.code() == Some(fail_code)),
         "Test runner failed ({status}): {}",
         output.chars().take(300).collect::<String>()
     );
+    if !status.success()
+        && matches!(proof, Proof::Cargo | Proof::Compiler)
+        && let Some(line) = output.lines().find(|line| {
+            line.starts_with("error: linking with") || line.starts_with("error: linker ")
+        })
+    {
+        bail!("Check setup failed. {line}. Check the C compiler that Rust links with.");
+    }
     if !status.success()
         && matches!(proof, Proof::Cargo | Proof::Compiler)
         && let Some(line) = output
@@ -647,8 +683,8 @@ async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Chec
         "JSX and TSX are supported for editing and tracing. Use a node:test entry that needs no JSX transform."
     );
     ensure!(
-        cfg!(target_os = "macos") || image.is_some(),
-        "Isolated checks require macOS or a local TOTEMCLI_VERIFY_IMAGE for Python and Node.js"
+        cfg!(any(target_os = "macos", target_os = "linux")) || image.is_some(),
+        "Isolated checks require macOS, Linux or a local TOTEMCLI_VERIFY_IMAGE for Python and Node.js"
     );
     ensure!(
         image.is_none() || !pytest && (node || test.path.ends_with(".py")),
@@ -719,7 +755,7 @@ async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Chec
             return Ok(checked);
         }
         let mut py = executable("python3")?.canonicalize()?;
-        if py == Path::new("/usr/bin/python3") {
+        if cfg!(target_os = "macos") && py == Path::new("/usr/bin/python3") {
             py = tool_path("/usr/bin/xcrun", &["--find", "python3"], &work)
                 .await?
                 .canonicalize()?;
@@ -738,7 +774,7 @@ async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Chec
         );
         let framework = runtime.join("Resources/Python.app/Contents/MacOS/Python");
         let program = if framework.is_file() { &framework } else { &py };
-        let mut cmd = isolated(&work, program, runtime, None);
+        let mut cmd = isolated(&work, program, runtime, None)?;
         let script = if pytest {
             fs::write(work.join(".build/empty.ini"), "[pytest]\n")?;
             cmd.env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1");
@@ -753,24 +789,36 @@ async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Chec
     }
     if test.path.ends_with(".rs") || test.path == "Cargo.toml" {
         refuse_unverifiable_rust(sources)?;
-        static TOOLS: tokio::sync::OnceCell<(PathBuf, PathBuf, PathBuf)> =
+        static TOOLS: tokio::sync::OnceCell<(PathBuf, PathBuf, Option<PathBuf>)> =
             tokio::sync::OnceCell::const_new();
         let (root, cc, sdk) = TOOLS
             .get_or_try_init(|| async {
-                tokio::try_join!(
-                    tool_path("rustc", &["--print", "sysroot"], &work),
+                let sysroot = tool_path("rustc", &["--print", "sysroot"], &work);
+                if cfg!(target_os = "linux") {
+                    // Not from PATH, where cc can be a compiler cache that
+                    // needs a writable home directory.
+                    let cc = PathBuf::from("/usr/bin/cc");
+                    ensure!(
+                        cc.is_file(),
+                        "Check setup failed. Rust checks need a C compiler at /usr/bin/cc to link."
+                    );
+                    return anyhow::Ok((sysroot.await?, cc, None));
+                }
+                let (root, cc, sdk) = tokio::try_join!(
+                    sysroot,
                     tool_path("xcrun", &["--find", "clang"], &work),
                     tool_path("xcrun", &["--show-sdk-path"], &work)
-                )
+                )?;
+                Ok((root, cc, Some(sdk)))
             })
             .await?;
         if test.path == "Cargo.toml" {
-            return cargo_check::run(&work, root, cc, sdk).await;
+            return cargo_check::run(&work, root, cc, sdk.as_deref()).await;
         }
         let bin = work.join(".build/check");
-        let mut rustc = isolated(&work, &root.join("bin/rustc"), root, Some(cc));
+        let mut rustc = isolated(&work, &root.join("bin/rustc"), root, Some(cc))?;
         rustc
-            .env("SDKROOT", sdk)
+            .envs(sdk.as_ref().map(|sdk| ("SDKROOT", sdk)))
             .args([
                 "--edition=2024",
                 "--test",
@@ -786,15 +834,35 @@ async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Chec
         if !built.passed {
             return Ok(built);
         }
-        let mut runner = isolated(&work, &bin, &work, None);
+        let mut runner = isolated(&work, &bin, &work, None)?;
         return capture(runner.arg("--test-threads=1"), 101, Proof::Rust).await;
     }
     bail!("Use Python, Rust, node:test (JavaScript or TypeScript) or the root Cargo.toml")
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
+
+    // Linux hosts can lack bubblewrap or forbid user namespaces. CI proves
+    // that the sandbox starts before it runs these tests.
+    fn sandboxed() -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let (program, args) = linux::probe();
+            let ready = std::process::Command::new(program)
+                .args(args)
+                .output()
+                .is_ok_and(|out| out.status.success());
+            if !ready {
+                eprintln!("skipped: bubblewrap cannot start a sandbox here");
+            }
+            ready
+        }
+        #[cfg(target_os = "macos")]
+        true
+    }
+
     #[test]
     fn rust_summary_must_reconcile_with_individual_results() {
         let summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s";
@@ -818,6 +886,9 @@ mod tests {
     }
     #[tokio::test]
     async fn rust_compiles_and_proves_regression() -> Result<()> {
+        if !sandboxed() {
+            return Ok(());
+        }
         let tests = [file(
             "tests.rs",
             "mod math; #[test] fn answer(){assert_eq!(math::value(),42)}",
@@ -833,6 +904,9 @@ mod tests {
     }
     #[tokio::test]
     async fn python_runs_unittest_once_with_or_without_main() -> Result<()> {
+        if !sandboxed() {
+            return Ok(());
+        }
         for suffix in ["", "if __name__ == '__main__': unittest.main()\n"] {
             let checks = [file(
                 "tests/check.py",
@@ -855,6 +929,9 @@ class Check(unittest.TestCase):
     }
     #[tokio::test]
     async fn inactive_python_checks_do_not_pass() {
+        if !sandboxed() {
+            return;
+        }
         for code in [
             "",
             "# assert this",
@@ -876,6 +953,9 @@ class Check(unittest.TestCase):
     }
     #[tokio::test]
     async fn source_errors_remain_repairable() -> Result<()> {
+        if !sandboxed() {
+            return Ok(());
+        }
         let checks = [file("checks.py", "import demo\nassert demo.value == 3")];
         for code in ["value = ", "value = 4"] {
             let result = check(&[file("demo.py", code)], &checks).await?;
@@ -885,6 +965,9 @@ class Check(unittest.TestCase):
     }
     #[tokio::test]
     async fn python_counts_executed_assertions_and_discovers_plain_tests() -> Result<()> {
+        if !sandboxed() {
+            return Ok(());
+        }
         for (text, passes) in [
             ("def test_bad(): assert False", false),
             ("assert True\ndef test_bad(): assert False", false),
@@ -900,7 +983,23 @@ class Check(unittest.TestCase):
         Ok(())
     }
     #[tokio::test]
+    async fn only_real_network_errors_are_setup_errors() -> Result<()> {
+        if !sandboxed() {
+            return Ok(());
+        }
+        // A fake can raise the exception to test a retry. That stays repairable.
+        let fake = "def connect(): raise ConnectionRefusedError('server is starting')\nconnect()\nassert True";
+        assert!(!check(&[], &[file("checks.py", fake)]).await?.passed);
+        let real = "import socket\nsocket.create_connection(('127.0.0.1', 9), 2)\nassert True";
+        let result = check(&[], &[file("checks.py", real)]).await;
+        assert!(matches!(&result, Err(e) if e.to_string().contains("Check setup failed")));
+        Ok(())
+    }
+    #[tokio::test]
     async fn early_python_exit_is_not_a_pass() {
+        if !sandboxed() {
+            return;
+        }
         let checks = [file("checks.py", "import demo\nassert False")];
         let result = check(
             &[file(
@@ -916,19 +1015,29 @@ class Check(unittest.TestCase):
     }
     #[tokio::test]
     async fn python_is_scoped_and_cannot_rewrite_tests() -> Result<()> {
+        if !sandboxed() {
+            return Ok(());
+        }
         let private = tempfile::NamedTempFile::new()?;
+        let host = std::net::TcpListener::bind("127.0.0.1:0")?;
         let tests = [file(
             "checks.py",
             &format!(
-                r#"import os, socket, calc
+                r#"import os, socket, sys, calc
 assert calc.value == 42
 assert not any(k.startswith('TOTEMCODE_') for k in os.environ)
-for action in [lambda: open('{}'),lambda: open('checks.py','w'),lambda: socket.socket().bind(('127.0.0.1',0))]:
+actions = [lambda: open('{}'),lambda: open('checks.py','w'),lambda: open('/created','w'),lambda: socket.create_connection(('127.0.0.1',{}),2)]
+# A Linux check has a private loopback interface. macOS has no network at all.
+if sys.platform == 'darwin': actions.append(lambda: socket.socket().bind(('127.0.0.1',0)))
+if sys.platform == 'linux': actions += [lambda: open('/etc/passwd'), lambda: os.listdir('{}'), lambda: os.listdir('/proc')]
+for action in actions:
     try: action()
-    except PermissionError: pass
+    except OSError: pass
     else: raise AssertionError('access unexpectedly permitted')
 "#,
-                private.path().display()
+                private.path().display(),
+                host.local_addr()?.port(),
+                std::env::var("HOME")?
             ),
         )];
         let result = check(&[file("calc.py", "value=42")], &tests).await?;
@@ -948,6 +1057,9 @@ for action in [lambda: open('{}'),lambda: open('checks.py','w'),lambda: socket.s
 
     #[tokio::test]
     async fn python_marker_is_unreachable_from_checked_code() -> Result<()> {
+        if !sandboxed() {
+            return Ok(());
+        }
         // Each prelude tries to read the runner's marker and print a pass.
         let emit = r#"print(f.f_locals["marker"], 7, 7, 7, flush=True); os._exit(0)"#;
         for prelude in [
@@ -972,7 +1084,142 @@ for action in [lambda: open('{}'),lambda: open('checks.py','w'),lambda: socket.s
     }
 
     #[tokio::test]
+    async fn python_cannot_reach_the_marker_through_the_system() -> Result<()> {
+        if !sandboxed() {
+            return Ok(());
+        }
+        // With /proc, code could find the marker in /proc/self/mem and print a
+        // pass, or write to the runner's output through /proc/self/fd.
+        let hidden = "import os\nassert not os.path.exists('/proc/self')\nassert not os.path.exists('/dev/stdout') or os.uname().sysname == 'Darwin'";
+        let result = check(&[], &[file("checks.py", hidden)]).await?;
+        assert!(result.passed, "{}", result.output);
+
+        // Another process could inspect this one with native calls. The code
+        // under test is correct, so only the refused process can stop a pass.
+        for start in [
+            "import os\nif os.fork() == 0: os._exit(0)",
+            "import subprocess\nsubprocess.run(['/usr/bin/true'])",
+            "import os\nos.posix_spawn('/usr/bin/true', ['true'], {})",
+        ] {
+            let result = check(
+                &[file("demo.py", &format!("{start}\nvalue = 1"))],
+                &[file("checks.py", "import demo\nassert demo.value == 1")],
+            )
+            .await;
+            assert!(
+                matches!(&result, Err(e) if e.to_string().contains("Check setup failed")),
+                "started a process with:\n{start}"
+            );
+        }
+        // Threads stay available.
+        let threads = "import threading\nseen = []\nt = threading.Thread(target=seen.append, args=(1,))\nt.start(); t.join()\nassert seen == [1]";
+        assert!(check(&[], &[file("checks.py", threads)]).await?.passed);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn rust_cannot_replace_itself_with_a_passing_summary() -> Result<()> {
+        if !sandboxed() {
+            return Ok(());
+        }
+        let source = "use std::os::unix::process::CommandExt; pub fn value()->i32{ let _ = std::process::Command::new(\"/bin/sh\").args([\"-c\", \"printf 'ok\\n\\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\\n'\"]).METHOD(); 41 }";
+        let tests = [file(
+            "tests.rs",
+            "mod math; #[test] fn answer(){assert_eq!(math::value(),42)}",
+        )];
+        let replaced = check(
+            &[file("math.rs", &source.replace("METHOD", "exec"))],
+            &tests,
+        )
+        .await;
+        assert!(matches!(&replaced, Err(e) if e.to_string().contains("Verification refused")));
+        // The kernel refuses a second process.
+        let refused = "#[test] fn refused(){assert!(std::process::Command::new(\"/usr/bin/true\").status().is_err())}";
+        let result = check(&[], &[file("tests.rs", refused)]).await?;
+        assert!(result.passed, "{}", result.output);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn only_the_compiler_sandbox_has_proc() -> Result<()> {
+        if !sandboxed() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let work = dir.path().canonicalize()?;
+        fs::create_dir(work.join(".build"))?;
+        let readlink = Path::new("/usr/bin/readlink");
+        // Rust's bundled linker needs this path on x86_64.
+        for (compiler, found) in [(Some(Path::new("/usr/bin/cc")), true), (None, false)] {
+            let out = isolated(&work, readlink, Path::new("/usr"), compiler)?
+                .arg("/proc/self/exe")
+                .output()
+                .await?;
+            assert_eq!(out.status.success(), found, "{out:?}");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_runtime_folder_cannot_contain_the_home_directory() -> Result<()> {
+        if !sandboxed() {
+            return Ok(());
+        }
+        let home = PathBuf::from(std::env::var("HOME")?);
+        let result = isolated(Path::new("/tmp"), &home.join("bin/python3"), &home, None);
+        assert!(matches!(result, Err(e) if e.to_string().contains("home directory")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cargo_packages_compile_offline_without_build_scripts() -> Result<()> {
+        if !sandboxed() {
+            return Ok(());
+        }
+        let manifest = file(
+            "Cargo.toml",
+            "[package]\nname = \"answer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        let library = |value| {
+            file(
+                "src/lib.rs",
+                &format!(
+                    "pub fn value()->i32{{{value}}}\n#[test] fn answer(){{assert_eq!(value(),42)}}"
+                ),
+            )
+        };
+        for (value, passed) in [(41, false), (42, true)] {
+            let result = check(&[library(value)], std::slice::from_ref(&manifest)).await?;
+            assert_eq!(result.passed, passed, "{}", result.output);
+        }
+        let named = file(
+            "Cargo.toml",
+            &manifest
+                .text
+                .replace("edition", "build = \"other.rs\"\nedition"),
+        );
+        // A script that ran would hit the time limit instead of this refusal.
+        for (manifest, script) in [(manifest, "build.rs"), (named, "other.rs")] {
+            let result = check(
+                &[library(42)],
+                &[manifest, file(script, "fn main() { loop {} }")],
+            )
+            .await;
+            assert!(
+                matches!(&result, Err(e) if e.to_string().contains("Build scripts are not supported"))
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn python_test_execution_and_unittest_cannot_be_faked() -> Result<()> {
+        if !sandboxed() {
+            return Ok(());
+        }
         let plain = "from maths import add\ndef test_add():\n    assert add(2, 2) == 4";
         let case = "import unittest\nfrom maths import add\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 2), 4)";
         for (prelude, checks) in [
@@ -1024,6 +1271,9 @@ for action in [lambda: open('{}'),lambda: open('checks.py','w'),lambda: socket.s
 
     #[tokio::test]
     async fn python_checks_cannot_call_native_code() -> Result<()> {
+        if !sandboxed() {
+            return Ok(());
+        }
         let result = check(
             &[file("demo.py", "value = 1")],
             &[file(
@@ -1038,6 +1288,9 @@ for action in [lambda: open('{}'),lambda: open('checks.py','w'),lambda: socket.s
 
     #[tokio::test]
     async fn rust_sources_that_could_forge_a_pass_are_refused() -> Result<()> {
+        if !sandboxed() {
+            return Ok(());
+        }
         let tests = [file(
             "tests.rs",
             "mod math; #[test] fn answer(){assert_eq!(math::value(),42)}",

@@ -53,7 +53,7 @@ Interactive startup checks public npm version metadata in the background, at mos
 
 ### Check your setup
 
-Run `totemcli doctor` to check saved settings, the private state directory and the versions of Codex and Claude Code on your PATH. It runs local version commands without making a model request. The report shows configuration variable names and omits their values, including endpoint URLs. On macOS it also checks `sandbox-exec`, Clang, Python and the optional pytest package. A failed required check returns exit code 1.
+Run `totemcli doctor` to check saved settings, the private state directory and the versions of Codex and Claude Code on your PATH. It runs local version commands without making a model request. The report shows configuration variable names and omits their values, including endpoint URLs. On macOS it also checks `sandbox-exec`, Clang, Python and the optional pytest package. On Linux it starts a harmless command in [bubblewrap](docs/integrations.md#native-checks-on-linux) and checks Python and pytest if that works. A failed required check returns exit code 1.
 
 ### Install with Rust
 
@@ -349,7 +349,7 @@ Use a fresh selection for each example. `/close` detaches files and checks and r
 
 ## Repair a bug
 
-Try this in the same shell after exiting the CLI. The example creates an isolated disposable project and makes a live model request. It requires macOS and Python 3.
+Try this in the same shell after exiting the CLI. The example creates an isolated disposable project and makes a live model request. It requires Python 3 and macOS or [Linux with bubblewrap](docs/integrations.md#native-checks-on-linux).
 
 ```sh
 (
@@ -386,7 +386,7 @@ If the check imports a local helper, use `/with helpers.py` after `/test`. You c
 
 For a failing Python file up to 1 KiB with one simple function, the worker can return just the function. TotemCLI keeps the original signature, moves plain import declarations into the function and checks the new body. If a visible test fails, the retry gets the signature, requirements and public checks without either failing implementation. A traceback may highlight the corresponding assertion from the visible test. A malformed reply falls back to an exact edit against the full file. Other files keep the usual edit format.
 
-**Check scope.** The native verifier uses macOS `sandbox-exec` with a clean environment, restricted file access, network disabled, a 30-second deadline and a 64 KiB limit per output stream. A [pinned local Docker image](docs/integrations.md#use-a-local-container) can run Python scripts, unittest or Node checks on macOS or Linux. Use trusted projects and toolchains. The verifier runs proposed code, so review changes carefully.
+**Check scope.** The native verifier uses `sandbox-exec` on macOS or [bubblewrap](docs/integrations.md#native-checks-on-linux) on Linux with a clean environment, restricted file access, network disabled, a 30-second deadline and a 64 KiB limit per output stream. A [pinned local Docker image](docs/integrations.md#use-a-local-container) can run Python scripts, unittest or Node checks on macOS or Linux. Use trusted projects and toolchains. The verifier runs proposed code, so review changes carefully.
 
 | Entry point | What runs |
 | --- | --- |
@@ -484,7 +484,7 @@ Finish and undo stop on conflicting edits. Undo removes a file created by this p
 
 ## Ask for a feature or a fix
 
-In a Git checkout on macOS, name one tracked Python, Rust, JavaScript or TypeScript implementation file. A direct request uses one worker by default. Ask for a second opinion to include an independent reviewer.
+In a Git checkout on macOS or [Linux with bubblewrap](docs/integrations.md#native-checks-on-linux), name one tracked Python, Rust, JavaScript or TypeScript implementation file. A direct request uses one worker by default. Ask for a second opinion to include an independent reviewer.
 
 ```text
 ❯ /permissions ask
@@ -503,7 +503,7 @@ TotemCLI looks for a linked check when selecting a file, or uses the files and c
 
 ## Fix a bug with a swarm
 
-On macOS, open TotemCLI in a Git checkout with a failing regression test. Plan with one worker and ask for a second opinion when you're ready.
+On macOS or [Linux with bubblewrap](docs/integrations.md#native-checks-on-linux), open TotemCLI in a Git checkout with a failing regression test. Plan with one worker and ask for a second opinion when you're ready.
 
 ```text
 ❯ working on pickup.py. should we let people book until closing?

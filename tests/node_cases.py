@@ -3,13 +3,14 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import unittest
 from pathlib import Path
 
+from sandbox import NATIVE
+
 
 def native_node():
-    if sys.platform != "darwin" or not shutil.which("node"):
+    if not NATIVE or not shutil.which("node"):
         return False
     try:
         version = subprocess.check_output(["node", "--version"], text=True, timeout=5)
@@ -88,7 +89,7 @@ class NodeTests:
         self.run_cli("--solve", "--file", "Title.jsx", "--test", "Card.tsx", "fix", success=False)
         self.assertFalse(self.server.calls)
 
-    @unittest.skipUnless(native_node(), "macOS with Node.js 24+")
+    @unittest.skipUnless(native_node(), "native verifier with Node.js 24+")
     def test_node_fix_rechecks_multiple_spans_and_private_guard(self):
         source, test = self.node_project()
         initial = source.read_text()
@@ -118,7 +119,7 @@ class NodeTests:
         self.run_cli("--check", "--project", "--test", "tests/" + test.name, "--guard", guard.name, success=False)
         self.assertEqual(len(self.server.calls), 1)
 
-    @unittest.skipUnless(native_node(), "macOS with Node.js 24+")
+    @unittest.skipUnless(native_node(), "native verifier with Node.js 24+")
     def test_node_checks_require_completed_real_cases(self):
         (self.root / "value.cjs").write_text("module.exports = 7;\n")
         check = self.root / "value.spec.cjs"
