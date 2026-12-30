@@ -104,6 +104,25 @@ fn clipboard() -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Terminals escape spaces, parentheses and other punctuation in dropped paths.
+// Quoted paths are already literal.
+pub fn unescape(input: &str) -> String {
+    if input.starts_with(['\'', '"']) {
+        return input.trim_matches(['\'', '"']).to_owned();
+    }
+    let mut chars = input.chars().peekable();
+    let mut path = String::new();
+    while let Some(mut c) = chars.next() {
+        if c == '\\'
+            && let Some(next) = chars.next_if(|n| *n == ' ' || n.is_ascii_punctuation())
+        {
+            c = next;
+        }
+        path.push(c);
+    }
+    path
+}
+
 // Only recognize a local image dropped on its own line. Never interpret a
 // filename mentioned in a question as permission to share a file.
 pub fn dropped(line: &str) -> Option<PathBuf> {
@@ -121,7 +140,7 @@ pub fn dropped(line: &str) -> Option<PathBuf> {
     if !first.strip_prefix('/')?.contains('/') {
         return None;
     }
-    Some(name.replace("\\ ", " ").into())
+    Some(unescape(line.trim()).into())
 }
 
 // Both macOS capture modes write one PNG in a private, short-lived directory.
@@ -380,6 +399,17 @@ mod tests {
             "/tmp/note.md",
         ] {
             assert_eq!(dropped(text), None);
+        }
+    }
+
+    #[test]
+    fn dropped_paths_unescape_shell_punctuation() {
+        for (line, path) in [
+            (r"/tmp/Shot\ \(1\).png", "/tmp/Shot (1).png"),
+            (r"/tmp/Sam\'s\ \&\ co.jpg", "/tmp/Sam's & co.jpg"),
+            (r"'/tmp/a\(b.png'", r"/tmp/a\(b.png"),
+        ] {
+            assert_eq!(dropped(line), Some(path.into()), "{line}");
         }
     }
 
