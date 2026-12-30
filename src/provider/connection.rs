@@ -79,17 +79,20 @@ pub struct Saved {
 }
 
 impl Saved {
-    pub fn load() -> Result<Self> {
-        let dir = journal::private_dir()?;
+    fn load_from(dir: &Path) -> Result<Self> {
         let path = dir.join("connections");
+        ensure!(!path.is_symlink(), "Settings links are not allowed.");
         if !path.try_exists()? {
             return Ok(Self::default());
         }
-        journal::ensure_private(&dir, false)?;
+        journal::ensure_private(dir, false)?;
         let record: Self = serde_json::from_slice(&journal::read_bounded(&path, 65536)?)
             .context("Invalid saved connections")?;
+        ensure!(record.servers.len() <= 24, "Too many saved connections.");
+        let mut seen = std::collections::HashSet::with_capacity(record.servers.len());
         for base in &record.servers {
             ensure!(&normalize(base)? == base, "Invalid saved API root.");
+            ensure!(seen.insert(base.as_str()), "Duplicate saved connection.");
         }
         ensure!(
             record
@@ -99,6 +102,10 @@ impl Saved {
             "Invalid active API root."
         );
         Ok(record)
+    }
+
+    pub fn load() -> Result<Self> {
+        Self::load_from(&journal::private_dir()?)
     }
 
     fn update(&mut self, base: &str, key: Option<&[u8]>) -> Result<()> {
@@ -259,9 +266,107 @@ pub(super) mod store {
 pub(super) mod store {
     use super::*;
     use std::{
-        io::Write,
-        process::{Command, Stdio},
+        io::{Read, Write},
+        process::{Child, Command, Stdio},
+        time::{Duration, Instant},
     };
+
+    const STORE_TIMEOUT: Duration = Duration::from_secs(10);
+    const MAX_SECRET_OUTPUT: usize = 16_384;
+
+    #[cfg(unix)]
+    fn kill_child(pid: u32, child: &mut Child) {
+        if let Some(id) = rustix::process::Pid::from_raw(pid as i32) {
+            let _ = rustix::process::kill_process_group(id, rustix::process::Signal::KILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(not(unix))]
+    fn kill_child(_pid: u32, child: &mut Child) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    pub(super) fn run_command(
+        mut cmd: Command,
+        key: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<Secret> {
+        for var in [
+            "TOTEMCLI_API_KEY",
+            "TOTEMCLI_ROUTER_KEY",
+            "TOTEMCODE_API_KEY",
+            "TOTEMCODE_ROUTER_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENROUTER_API_KEY",
+            "GEMINI_API_KEY",
+            "AI_GATEWAY_API_KEY",
+            "CODEX_API_KEY",
+        ] {
+            cmd.env_remove(var);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd
+            .stdin(if key.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let pid = child.id();
+        if let Some(bytes) = key
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            stdin.write_all(bytes)?;
+        }
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Zeroizing::new(Vec::new());
+            let mut limited = stdout.take(MAX_SECRET_OUTPUT as u64 + 1);
+            let res = limited.read_to_end(&mut buf);
+            let _ = tx.send(res.map(|_| buf));
+        });
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() >= deadline => {
+                    kill_child(pid, &mut child);
+                    anyhow::bail!("Timed out waiting for the OS credential store.");
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(err) => {
+                    kill_child(pid, &mut child);
+                    return Err(err.into());
+                }
+            }
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let output = match rx.recv_timeout(remaining.max(Duration::from_millis(100))) {
+            Ok(res) => res?,
+            Err(_) => anyhow::bail!("Timed out reading from the OS credential store."),
+        };
+        ensure!(
+            output.len() <= MAX_SECRET_OUTPUT,
+            "OS credential store returned an oversized value."
+        );
+        ensure!(
+            status.success(),
+            "Unlock the OS credential store and try again."
+        );
+        Ok(output)
+    }
+
     fn run(action: &str, account: &str, key: Option<&[u8]>) -> Result<Secret> {
         ensure!(store_name().is_some(), "No OS credential store available.");
         let mut cmd = Command::new("/usr/bin/secret-tool");
@@ -269,21 +374,8 @@ pub(super) mod store {
         if key.is_some() {
             cmd.arg("--label=TotemCLI API");
         }
-        let mut child = cmd
-            .args(["application", "totemcli", "endpoint", account])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        if let Some(bytes) = key {
-            child.stdin.take().unwrap().write_all(bytes)?;
-        }
-        let out = child.wait_with_output()?;
-        ensure!(
-            out.status.success(),
-            "Unlock the OS credential store and try again."
-        );
-        Ok(Zeroizing::new(out.stdout))
+        cmd.args(["application", "totemcli", "endpoint", account]);
+        run_command(cmd, key, STORE_TIMEOUT)
     }
     pub fn save(account: &str, key: &[u8]) -> Result<()> {
         run("store", account, Some(key)).map(drop)
@@ -293,5 +385,133 @@ pub(super) mod store {
     }
     pub fn remove(account: &str) -> Result<()> {
         run("clear", account, None).map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_rejects_paths_credentials_and_non_loopback_http() {
+        assert_eq!(
+            normalize("https://api.openai.com/v1/").unwrap(),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalize("http://127.0.0.1:11434/v1").unwrap(),
+            "http://127.0.0.1:11434/v1"
+        );
+        for bad in [
+            "http://api.openai.com/v1",
+            "https://user:pass@api.openai.com/v1",
+            "https://api.openai.com/v1?x=1",
+            "https://api.openai.com/v1#frag",
+            "https://api.openai.com/v1/chat/completions",
+            "https://api.openai.com/v1/responses",
+            "https://api.openai.com/v1/messages",
+            "https://api.openai.com/v1/models",
+            "https://api.openai.com/v1 extra",
+        ] {
+            assert!(normalize(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn valid_model_and_validate_key_enforce_boundaries() {
+        assert!(valid_model("gpt-5"));
+        assert!(valid_model("openai/gpt-oss-20b"));
+        assert!(!valid_model(""));
+        assert!(!valid_model("-bad"));
+        assert!(!valid_model("@alias"));
+        assert!(!valid_model("codex"));
+        assert!(!valid_model("has space"));
+
+        assert_eq!(validate(b"sk-test-123").unwrap(), "sk-test-123");
+        assert!(validate(b"").is_err());
+        assert!(validate(b"sk test").is_err());
+        assert!(validate(&vec![b'a'; 4097]).is_err());
+    }
+
+    #[test]
+    fn saved_load_from_rejects_symlinks_duplicates_and_excess_servers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        assert!(Saved::load_from(dir.path())?.servers.is_empty());
+
+        let conn_path = dir.path().join("connections");
+        let valid = Saved {
+            active: Some("https://api.openai.com/v1".into()),
+            servers: vec!["https://api.openai.com/v1".into()],
+        };
+        journal::write_private(&conn_path, &valid)?;
+        assert_eq!(Saved::load_from(dir.path())?.servers.len(), 1);
+
+        // Duplicate entries rejected.
+        let dup = Saved {
+            active: Some("https://api.openai.com/v1".into()),
+            servers: vec![
+                "https://api.openai.com/v1".into(),
+                "https://api.openai.com/v1".into(),
+            ],
+        };
+        journal::write_private(&conn_path, &dup)?;
+        assert!(Saved::load_from(dir.path()).is_err());
+
+        // More than 24 servers rejected.
+        let too_many = Saved {
+            active: None,
+            servers: (0..25)
+                .map(|i| format!("https://example{i}.invalid/v1"))
+                .collect(),
+        };
+        journal::write_private(&conn_path, &too_many)?;
+        assert!(Saved::load_from(dir.path()).is_err());
+
+        // Unknown active server rejected.
+        let bad_active = Saved {
+            active: Some("https://other.invalid/v1".into()),
+            servers: vec!["https://api.openai.com/v1".into()],
+        };
+        journal::write_private(&conn_path, &bad_active)?;
+        assert!(Saved::load_from(dir.path()).is_err());
+
+        // Dangling symlink rejected before try_exists().
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&conn_path)?;
+            std::os::unix::fs::symlink(dir.path().join("missing-target"), &conn_path)?;
+            assert!(Saved::load_from(dir.path()).is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(all(not(target_os = "macos"), unix))]
+    #[test]
+    fn store_run_command_enforces_timeout_and_output_cap() -> Result<()> {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        let mut ok = Command::new("/bin/sh");
+        ok.args(["-c", "printf '%s' sk-secret-value"]);
+        let secret = store::run_command(ok, None, Duration::from_secs(5))?;
+        assert_eq!(&*secret, b"sk-secret-value");
+
+        let mut hang = Command::new("/bin/sh");
+        hang.args(["-c", "sleep 5"]);
+        let started = Instant::now();
+        let err = store::run_command(hang, None, Duration::from_millis(150)).unwrap_err();
+        assert!(err.to_string().contains("Timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let mut huge = Command::new("/bin/sh");
+        huge.args(["-c", "head -c 20000 /dev/zero | tr '\\0' 'x'"]);
+        let err = store::run_command(huge, None, Duration::from_secs(5)).unwrap_err();
+        assert!(err.to_string().contains("oversized"), "{err}");
+        Ok(())
     }
 }
