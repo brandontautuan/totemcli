@@ -558,9 +558,11 @@ async fn capture(cmd: &mut Command, fail_code: i32, proof: Proof<'_>) -> Result<
                     "PermissionError:",
                     "Operation not permitted",
                     "Read-only file system",
-                    "ConnectionRefusedError:",
-                    "Network is unreachable",
-                    "socket.gaierror:",
+                    // The Linux sandbox has an empty network. Match the system
+                    // error, since a test can raise the same exception itself.
+                    "ConnectionRefusedError: [Errno 111]",
+                    "OSError: [Errno 101]",
+                    "socket.gaierror: [Errno",
                     "attempted relative import",
                     "No usable temporary directory",
                 ]
@@ -981,6 +983,19 @@ class Check(unittest.TestCase):
         Ok(())
     }
     #[tokio::test]
+    async fn only_real_network_errors_are_setup_errors() -> Result<()> {
+        if !sandboxed() {
+            return Ok(());
+        }
+        // A fake can raise the exception to test a retry. That stays repairable.
+        let fake = "def connect(): raise ConnectionRefusedError('server is starting')\nconnect()\nassert True";
+        assert!(!check(&[], &[file("checks.py", fake)]).await?.passed);
+        let real = "import socket\nsocket.create_connection(('127.0.0.1', 9), 2)\nassert True";
+        let result = check(&[], &[file("checks.py", real)]).await;
+        assert!(matches!(&result, Err(e) if e.to_string().contains("Check setup failed")));
+        Ok(())
+    }
+    #[tokio::test]
     async fn early_python_exit_is_not_a_pass() {
         if !sandboxed() {
             return;
@@ -1186,9 +1201,16 @@ for action in actions:
                 .text
                 .replace("edition", "build = \"other.rs\"\nedition"),
         );
+        // A script that ran would hit the time limit instead of this refusal.
         for (manifest, script) in [(manifest, "build.rs"), (named, "other.rs")] {
-            let result = check(&[library(42)], &[manifest, file(script, "fn main() {}")]).await;
-            assert!(matches!(&result, Err(e) if e.to_string().contains("Cargo setup failed")));
+            let result = check(
+                &[library(42)],
+                &[manifest, file(script, "fn main() { loop {} }")],
+            )
+            .await;
+            assert!(
+                matches!(&result, Err(e) if e.to_string().contains("Build scripts are not supported"))
+            );
         }
         Ok(())
     }

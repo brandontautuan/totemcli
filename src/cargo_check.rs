@@ -9,7 +9,6 @@ const BUILD_SCRIPT: &str =
     "Cargo setup failed. Build scripts are not supported in isolated checks.";
 
 pub(super) async fn run(work: &Path, root: &Path, cc: &Path, sdk: Option<&Path>) -> Result<Check> {
-    ensure!(!work.join("build.rs").is_file(), BUILD_SCRIPT);
     let build = work.join(".build");
     let target = build.join("target");
     let locked = work.join("Cargo.lock").is_file();
@@ -18,28 +17,61 @@ pub(super) async fn run(work: &Path, root: &Path, cc: &Path, sdk: Option<&Path>)
         // writable while the rest of the folder stays read-only.
         std::fs::File::create_new(work.join("Cargo.lock"))?;
     }
-    let mut cargo = isolated(work, &root.join("bin/cargo"), root, Some(cc))?;
-    cargo
-        .envs(sdk.map(|sdk| ("SDKROOT", sdk)))
-        .env("RUSTC", root.join("bin/rustc"))
-        .env("CARGO_HOME", build.join("home"))
-        .env("CARGO_INCREMENTAL", "0")
-        .env(
-            "CARGO_ENCODED_RUSTFLAGS",
-            format!("-Clinker={}", cc.display()),
-        )
-        .args([
-            "test",
-            "--offline",
-            "--no-run",
-            "--tests",
-            "--message-format=json-render-diagnostics",
-            "--target-dir",
-        ])
-        .arg(&target);
-    if locked {
-        cargo.arg("--locked");
+    let command = |args: &[&str]| -> Result<_> {
+        let mut cargo = isolated(work, &root.join("bin/cargo"), root, Some(cc))?;
+        cargo
+            .envs(sdk.map(|sdk| ("SDKROOT", sdk)))
+            .env("RUSTC", root.join("bin/rustc"))
+            .env("CARGO_HOME", build.join("home"))
+            .env("CARGO_INCREMENTAL", "0")
+            .env(
+                "CARGO_ENCODED_RUSTFLAGS",
+                format!("-Clinker={}", cc.display()),
+            )
+            .args(args)
+            .arg("--offline");
+        if locked {
+            cargo.arg("--locked");
+        }
+        Ok(cargo)
+    };
+    // A build script could change what Cargo reports or builds. Read the
+    // manifests, including those of path dependencies, before anything runs.
+    let listed = capture(
+        &mut command(&["metadata", "--format-version=1"])?,
+        101,
+        Proof::Cargo,
+    )
+    .await?;
+    ensure!(
+        listed.passed,
+        "Cargo setup failed. Select a self-contained package and its modules. {}",
+        listed.output
+    );
+    let metadata: Value = serde_json::from_str(&listed.output)?;
+    let packages = metadata["packages"]
+        .as_array()
+        .context("Missing Cargo packages")?;
+    for target in packages
+        .iter()
+        .filter_map(|p| p["targets"].as_array())
+        .flatten()
+    {
+        let kinds = target["kind"]
+            .as_array()
+            .context("Missing Cargo target kind")?;
+        ensure!(
+            !kinds.iter().any(|kind| kind == "custom-build"),
+            BUILD_SCRIPT
+        );
     }
+    let mut cargo = command(&[
+        "test",
+        "--no-run",
+        "--tests",
+        "--message-format=json-render-diagnostics",
+    ])?;
+    cargo.arg("--target-dir").arg(&target);
     let compiled = capture(&mut cargo, 101, Proof::Cargo).await?;
     if !compiled.passed {
         ensure!(
@@ -56,8 +88,7 @@ pub(super) async fn run(work: &Path, root: &Path, cc: &Path, sdk: Option<&Path>)
     let mut binaries = BTreeSet::new();
     for line in compiled.output.lines() {
         let event: Value = serde_json::from_str(line)?;
-        // A manifest can name another script. The macOS profile cannot start
-        // one. Elsewhere it could write to the folder with the test binaries.
+        // The manifests listed none. Stop if one ran anyway.
         ensure!(event["reason"] != "build-script-executed", BUILD_SCRIPT);
         if event["reason"] == "compiler-artifact"
             && event["profile"]["test"] == true

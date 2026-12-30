@@ -12,7 +12,7 @@ use std::{io::Seek, os::fd::AsFd};
 const BWRAP: &str = "/usr/bin/bwrap";
 
 /// Shared by every check and by `totemcli doctor`, so the report tests the
-/// same namespaces and mounts that a check needs.
+/// namespaces and mounts that every check needs. Compilers also get /proc.
 const BASE: &[&str] = &[
     "--unshare-all",
     "--die-with-parent",
@@ -187,7 +187,8 @@ pub(super) fn isolated(
         bind("--bind-try", &work.join("Cargo.lock"));
         bind("--ro-bind-try", Path::new("/etc/alternatives"));
         // Rust's bundled linker finds itself through /proc/self/exe. This
-        // sandbox holds no completion marker, and its /proc shows no host process.
+        // sandbox holds no completion marker, its /proc shows no host process,
+        // and build scripts are refused before Cargo compiles anything.
         cmd.args(["--proc", "/proc"]);
     } else {
         forbid_processes(&mut cmd)?;
