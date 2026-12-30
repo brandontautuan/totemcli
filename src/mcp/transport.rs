@@ -11,7 +11,7 @@ use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue},
 };
 use serde_json::{Value, json};
-use std::{env, path::Path, process::Stdio};
+use std::{env, path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout, Command},
@@ -50,38 +50,60 @@ fn base_environment(cmd: &mut Command) {
     }
 }
 
+fn valid_env_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains('=') && name.chars().all(|c| !c.is_control())
+}
+
 impl Pipes {
-    fn spawn(config: &Value) -> Result<Self> {
-        let mut cmd = Command::new(config["command"].as_str().context("Missing MCP command.")?);
+    fn build_command(config: &Value) -> Result<Command> {
+        let program = config["command"].as_str().context("Missing MCP command.")?;
+        ensure!(
+            !program.is_empty() && program.chars().all(|c| !c.is_control()),
+            "Invalid MCP command."
+        );
+        let mut cmd = Command::new(program);
         base_environment(&mut cmd);
-        if let Some(dir) = config["cwd"].as_str() {
-            ensure!(
-                Path::new(dir).is_absolute(),
-                "Use an absolute MCP working directory."
-            );
+        if let Some(dir) = config.get("cwd").filter(|v| !v.is_null()) {
+            let dir = dir
+                .as_str()
+                .filter(|d| Path::new(d).is_absolute() && !d.contains('\0'))
+                .context("Use an absolute MCP working directory.")?;
             cmd.current_dir(dir);
         }
-        if let Some(args) = config.get("args") {
+        if let Some(args) = config.get("args").filter(|v| !v.is_null()) {
             for a in args.as_array().context("Expected MCP arguments.")? {
-                cmd.arg(a.as_str().context("Expected a string argument.")?);
+                let arg = a.as_str().context("Expected a string argument.")?;
+                ensure!(!arg.contains('\0'), "Invalid MCP argument.");
+                cmd.arg(arg);
             }
         }
-        if let Some(keys) = config.get("env_vars") {
+        if let Some(keys) = config.get("env_vars").filter(|v| !v.is_null()) {
             for k in keys.as_array().context("Expected MCP variable names.")? {
                 let k = k
                     .as_str()
                     .context("Expected an environment variable name.")?;
+                ensure!(valid_env_name(k), "Invalid MCP environment variable name.");
                 if let Some(v) = env::var_os(k) {
                     cmd.env(k, v);
                 }
             }
         }
-        if let Some(vars) = config.get("env") {
+        if let Some(vars) = config.get("env").filter(|v| !v.is_null()) {
             for (k, v) in vars.as_object().context("Expected MCP environment.")? {
-                cmd.env(k, v.as_str().context("Expected a string variable.")?);
+                ensure!(valid_env_name(k), "Invalid MCP environment variable name.");
+                let val = v.as_str().context("Expected a string variable.")?;
+                ensure!(
+                    !val.contains('\0'),
+                    "Invalid MCP environment variable value."
+                );
+                cmd.env(k, val);
             }
         }
-        Self::start(cmd)
+        Ok(cmd)
+    }
+
+    fn spawn(config: &Value) -> Result<Self> {
+        Self::start(Self::build_command(config)?)
     }
 
     fn start(mut cmd: Command) -> Result<Self> {
@@ -219,7 +241,10 @@ impl Http {
                 }
             }
         }
-        if let Some(key) = config["bearer_token_env_var"].as_str() {
+        if let Some(key) = config.get("bearer_token_env_var").filter(|v| !v.is_null()) {
+            let key = key
+                .as_str()
+                .context("Expected an environment variable name.")?;
             add(
                 &mut headers,
                 "authorization",
@@ -230,6 +255,9 @@ impl Http {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(8))
+            .read_timeout(Duration::from_secs(120))
+            .timeout(Duration::from_secs(120))
             .build()?;
         Ok(Self {
             client,
@@ -491,5 +519,178 @@ impl Transport {
         }
         self.exchange(&json!({"jsonrpc":"2.0","id":self.seq,"method":method,"params":params}))
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn pipes_command_validates_inputs_and_scrubs_env() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cmd = Pipes::build_command(&json!({
+            "command": "echo",
+            "args": ["hello"],
+            "cwd": dir.path(),
+            "env": {"MCP_MODE": "strict"}
+        }))?;
+        let std_cmd = cmd.as_std();
+        assert_eq!(std_cmd.get_program(), OsStr::new("echo"));
+        assert_eq!(std_cmd.get_current_dir(), Some(dir.path()));
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = std_cmd.get_envs().collect();
+        assert!(envs.contains(&(OsStr::new("MCP_MODE"), Some(OsStr::new("strict")))));
+        assert!(!envs.iter().any(|(k, _)| *k == OsStr::new("OPENAI_API_KEY")));
+
+        for bad in [
+            json!({"command": ""}),
+            json!({"command": "echo\nbad"}),
+            json!({"command": "echo", "cwd": "relative/dir"}),
+            json!({"command": "echo", "cwd": 123}),
+            json!({"command": "echo", "env": {"": "1"}}),
+            json!({"command": "echo", "env": {"BAD=KEY": "1"}}),
+            json!({"command": "echo", "env": {"BAD\nKEY": "1"}}),
+            json!({"command": "echo", "env_vars": ["BAD=KEY"]}),
+        ] {
+            assert!(Pipes::build_command(&bad).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn http_rejects_headers_helper_reserved_headers_and_marks_sensitive() -> Result<()> {
+        for bad in [
+            json!({"url": "http://example.com/mcp"}),
+            json!({"url": "https://example.com/mcp", "headersHelper": "/bin/echo"}),
+            json!({"url": "https://example.com/mcp", "headers": {"Host": "evil.example"}}),
+            json!({"url": "https://example.com/mcp", "headers": {"MCP-Session-Id": "forged"}}),
+            json!({"url": "https://example.com/mcp", "http_headers": {"Proxy-Authorization": "x"}}),
+            json!({"url": "https://example.com/mcp", "bearer_token_env_var": 42}),
+        ] {
+            assert!(Http::new(&bad).is_err(), "{bad}");
+        }
+
+        let http = Http::new(&json!({
+            "url": "http://127.0.0.1:9999/mcp",
+            "headers": {"Authorization": "Bearer secret-token", "X-Custom": "val"}
+        }))?;
+        assert!(http.headers["authorization"].is_sensitive());
+        assert!(http.headers["x-custom"].is_sensitive());
+        Ok(())
+    }
+
+    async fn serve_once(
+        listener: &TcpListener,
+        status_line: &str,
+        extra_headers: &str,
+        body: &str,
+    ) -> String {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut req = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            req.extend_from_slice(&buf[..n]);
+            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = std::str::from_utf8(&req[..pos]).unwrap();
+                let content_len = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if req.len() >= pos + 4 + content_len {
+                    break;
+                }
+            }
+        }
+        let response = format!(
+            "HTTP/1.1 {status_line}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        String::from_utf8_lossy(&req).into_owned()
+    }
+
+    #[tokio::test]
+    async fn http_exchange_tracks_session_refuses_redirects_and_masks_auth_errors() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let mut http = Http::new(&json!({
+            "url": format!("http://{addr}/mcp"),
+            "headers": {"Authorization": "Bearer secret-123"}
+        }))?;
+
+        let server = tokio::spawn(async move {
+            let r1 = serve_once(
+                &listener,
+                "200 OK",
+                "Content-Type: application/json\r\nMcp-Session-Id: sess-abc\r\n",
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}"#,
+            )
+            .await;
+            let r2 = serve_once(
+                &listener,
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#,
+            )
+            .await;
+            let _r3 = serve_once(
+                &listener,
+                "302 Found",
+                "Location: http://127.0.0.1:1/steal\r\n",
+                "",
+            )
+            .await;
+            let _r4 = serve_once(
+                &listener,
+                "401 Unauthorized",
+                "Content-Type: text/plain\r\n",
+                "sensitive-backend-secret",
+            )
+            .await;
+            (r1, r2)
+        });
+
+        let init = http
+            .exchange(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}))
+            .await?;
+        assert_eq!(init["protocolVersion"], "2025-11-25");
+        assert!(http.headers["mcp-session-id"].is_sensitive());
+
+        let tools = http
+            .exchange(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}))
+            .await?;
+        assert_eq!(tools["tools"], json!([]));
+
+        let redirect_err = http
+            .exchange(&json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}))
+            .await
+            .unwrap_err();
+        assert!(redirect_err.to_string().contains("HTTP 302"));
+
+        let auth_err = http
+            .exchange(&json!({"jsonrpc":"2.0","id":4,"method":"tools/list","params":{}}))
+            .await
+            .unwrap_err();
+        assert!(auth_err.to_string().contains("authorization required"));
+        assert!(!auth_err.to_string().contains("sensitive-backend-secret"));
+
+        let (_, req2) = server.await?;
+        assert!(
+            req2.to_ascii_lowercase()
+                .contains("mcp-session-id: sess-abc")
+        );
+        Ok(())
     }
 }
