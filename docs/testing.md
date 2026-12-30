@@ -18,7 +18,7 @@ The latency test measures startup, a saved session's `/status` command and a syn
 
 Run `python3 tests/client_configs.py` after a release build with Python 3.11+. It parses all eight snippet variants from the [config helper](../examples/client_config.py), starts each selected command from another directory and requests context or local help. The check also requires five invalid selections to exit with no configuration. Launching an entry directly does not test the editor itself.
 
-Start with `make check`. The terminal suite exercises the [JSON, MCP, ACP and provider interfaces](integrations.md) through real subprocesses, loopback providers and temporary projects. Tests include old MCP clients, malformed requests, cancellation, out-of-scope file references, private guards, partial streams and disjoint changes in one file. A Node.js 24+ installation enables the native macOS Node cases.
+Start with `make check`. The terminal suite exercises the [JSON, MCP, ACP and provider interfaces](integrations.md) through real subprocesses, loopback providers and temporary projects. Tests include old MCP clients, malformed requests, cancellation, out-of-scope file references, private guards, partial streams and disjoint changes in one file. A Node.js 24+ installation enables the native macOS Node cases. The completion tests load the generated scripts into Bash, Zsh and Fish and report a skip for a shell that is not installed.
 
 ```sh
 cargo build --locked --release

@@ -23,6 +23,7 @@ from pathlib import Path
 
 import project
 from bridge_cases import BridgeTests
+from completion_cases import CompletionTests
 from mcp_cases import McpTests, mcp_http
 from node_cases import NodeTests
 from pool_cases import PoolTests
@@ -209,7 +210,8 @@ class Endpoint(BaseHTTPRequestHandler):
         self.reply(json.dumps({"choices": [{"message": {"content": result}}]}))
 
 
-class Terminal(Preferences, PoolTests, McpTests, NodeTests, BridgeTests, ProviderTests, unittest.TestCase):
+class Terminal(Preferences, PoolTests, McpTests, NodeTests, BridgeTests, ProviderTests,
+               CompletionTests, unittest.TestCase):
     cli = CLI
 
     def setUp(self):

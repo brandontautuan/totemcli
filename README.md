@@ -55,6 +55,16 @@ Interactive startup checks public npm version metadata in the background, at mos
 
 Run `totemcli doctor` to check saved settings, the private state directory and the versions of Codex and Claude Code on your PATH. It runs local version commands without making a model request. The report shows configuration variable names and omits their values, including endpoint URLs. On macOS it also checks `sandbox-exec`, Clang, Python and the optional pytest package. A failed required check returns exit code 1.
 
+### Shell completions
+
+`totemcli --completions SHELL` prints a completion script for Bash, Zsh or Fish. It covers options, fixed values such as `--context lean` and file paths, for both `totemcli` and `totem`. Nothing is installed for you. Save the script, then open a new terminal. Pressing Tab never starts TotemCLI or contacts a provider. After an update, run the same command again to pick up new options.
+
+| Shell | Save the script | Load it |
+| --- | --- | --- |
+| Bash | `totemcli --completions bash > ~/.totemcli-completion.bash` | Add `. ~/.totemcli-completion.bash` to `~/.bashrc`, or to `~/.bash_profile` on macOS. |
+| Zsh | `mkdir -p ~/.zfunc && totemcli --completions zsh > ~/.zfunc/_totemcli` | Add `fpath=(~/.zfunc $fpath)` to `~/.zshrc` above the line that runs `compinit`. Without one, also add `autoload -Uz compinit && compinit`. |
+| Fish | `mkdir -p ~/.config/fish/completions`, then `for name in totem totemcli; totemcli --completions fish > ~/.config/fish/completions/$name.fish; end` | Fish loads both files on its own. |
+
 ### Install with Rust
 
 With [stable Rust](https://rustup.rs/), you can build the current version from GitHub.
