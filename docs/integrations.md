@@ -14,7 +14,7 @@ These interfaces require TotemCLI 0.6.0 or later. For an [installed release](../
 
 ## Try it without an account
 
-The following example requires the macOS verifier with Python 3 or the [optional container](#use-a-local-container). Use the installed command or set `TC` to the absolute path of your build. The new directory contains only this example.
+The following example requires Python 3 with the macOS or [Linux](#native-checks-on-linux) verifier, or the [optional container](#use-a-local-container). Use the installed command or set `TC` to the absolute path of your build. The new directory contains only this example.
 
 ```sh
 TC="${TC:-$(command -v totemcli)}"
@@ -189,6 +189,20 @@ Use Node.js 24 or newer and import `test` from `node:test`. Pick an entry such a
 ```
 
 The static scanner follows simple relative imports, re-exports, literal `import()` and literal `require()`. It can miss dependencies. Review the plan and supply any missing files. Tracing covers JS, MJS, CJS, TS, MTS, CTS, JSX and TSX. The runner uses [Node's test API](https://nodejs.org/docs/latest-v24.x/api/test.html) and [erasable TypeScript](https://nodejs.org/docs/latest-v24.x/api/typescript.html). It requires a completed test and ignores skip-only suites as evidence. JSX and TSX can be traced and edited but need a separate transform to execute. No package installation, tsconfig processing, type checking, Jest, Vitest or custom loader runs here.
+
+## Native checks on Linux
+
+Install [bubblewrap](https://github.com/containers/bubblewrap) from your distribution, for example with `sudo apt install bubblewrap`. Then run `totemcli doctor` to confirm that this host can start a sandbox. Native checks cover Python, unittest, pytest, `node:test`, Rust test roots and offline Cargo packages. Rust checks also need `cc`.
+
+Ubuntu 24.04 and newer can refuse the user namespaces that bubblewrap needs. If `doctor` reports this, enable the AppArmor profile that Ubuntu ships for it.
+
+```sh
+sudo apt install apparmor-profiles
+sudo ln -s /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+```
+
+Checked code sees a read-only copy of the selected files, `/usr` and the selected runtime. It gets no home directory, host network, `/proc` or new processes. Rust sources that use `exec` are refused because such a program could print its own passing result. If bubblewrap is missing or cannot start, the check fails. There is no unrestricted fallback.
 
 ## Use a local container
 

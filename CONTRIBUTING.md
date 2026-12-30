@@ -30,7 +30,7 @@ The first build downloads locked dependencies. Tests use temporary files, loopba
 | Exercise optimized builds, interruptions and recovery | `make check-release` |
 | Measure the local CLI without inference | `python3 tests/latency.py -n 30 target/release/totemcli` |
 
-Linux covers portable behavior and the [optional container verifier](docs/integrations.md#use-a-local-container). Native verification requires macOS with the Xcode command line tools and `sandbox-exec`. Use Node.js 24+ for JavaScript and TypeScript checks. For the optional pytest case, use a Python installation with pytest on PATH. CI installs the version in [.github/requirements.txt](.github/requirements.txt). Report skipped checks, including the timing-sensitive process kill test. See the [testing guide](docs/testing.md) before running paid comparisons.
+Native verification requires macOS with the Xcode command line tools and `sandbox-exec`, or Linux with [bubblewrap](docs/integrations.md#native-checks-on-linux). Without it, those tests are skipped. Both can use the [optional container verifier](docs/integrations.md#use-a-local-container). Use Node.js 24+ for JavaScript and TypeScript checks. For the optional pytest case, use a Python installation with pytest on PATH. CI installs the version in [.github/requirements.txt](.github/requirements.txt). Report skipped checks, including the timing-sensitive process kill test. See the [testing guide](docs/testing.md) before running paid comparisons.
 
 ## Where to work
 

@@ -248,13 +248,39 @@ pub fn run() -> bool {
     if crate::provider::setting("TOTEMCLI_VERIFY_IMAGE").is_some() {
         lines.push("  [info] Local Docker image configured for Python and node:test. Run --check to verify it.".to_owned());
     }
-    if cfg!(target_os = "macos") {
+    #[cfg(target_os = "linux")]
+    let native = {
+        // Start a harmless command with the same namespaces as a real check.
+        // An installed bubblewrap can still be refused by the host.
+        let (bwrap, args) = crate::verify::linux::probe();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let ready = probe(bwrap, &args, PROBE_TIMEOUT, &[]).is_some();
+        lines.push(
+            if ready {
+                "  [PASS] bubblewrap · native checks can start a sandbox"
+            } else if is_executable(bwrap) {
+                "  [info] bubblewrap · installed, but this host refuses the sandbox. Allow unprivileged user namespaces for /usr/bin/bwrap or set TOTEMCLI_VERIFY_IMAGE."
+            } else {
+                "  [info] bubblewrap · not found at /usr/bin/bwrap. Install the bubblewrap package for native checks or set TOTEMCLI_VERIFY_IMAGE."
+            }
+            .to_owned(),
+        );
+        ready
+    };
+    #[cfg(not(target_os = "linux"))]
+    let native = cfg!(target_os = "macos");
+    if native {
         lines.push(if find_on_path("node").is_some() {
             "  [info] node      · found on PATH, node:test requires Node.js 24+".to_owned()
         } else {
             "  [info] node      · unavailable, optional for JavaScript and TypeScript checks"
                 .to_owned()
         });
+    }
+    if cfg!(target_os = "linux") && native && find_on_path("cc").is_none() {
+        lines.push("  [info] cc        · unavailable, needed only for Rust checks".to_owned());
+    }
+    if cfg!(target_os = "macos") {
         let sandbox = Path::new("/usr/bin/sandbox-exec");
         if is_executable(sandbox) {
             lines.push(
@@ -280,6 +306,8 @@ pub fn run() -> bool {
                 lines.push("  [FAIL] clang     · xcrun not found on PATH".to_owned());
             }
         }
+    }
+    if native {
         let python = find_on_path("python3");
         let detected = python
             .as_deref()
@@ -292,7 +320,7 @@ pub fn run() -> bool {
         }
         // Match the verifier's isolated import path. Skip .pth files and plugins.
         let pytest = python.as_deref().and_then(|path| {
-            let script = "import sys, sysconfig\nsys.path.append(sysconfig.get_path('purelib'))\nimport pytest\nprint(pytest.__version__)";
+            let script = "import sys, sysconfig\nsys.path.append(sysconfig.get_path('purelib'))\nif 'deb_system' in sysconfig.get_scheme_names(): sys.path.append(sysconfig.get_path('purelib', 'deb_system'))\nimport pytest\nprint(pytest.__version__)";
             probe(
                 path,
                 &["-I", "-S", "-B", "-c", script],
@@ -308,8 +336,8 @@ pub fn run() -> bool {
                     .to_owned(),
             );
         }
-    } else {
-        lines.push("  [info] Native checks run only on macOS. For isolated Python or node:test checks, set TOTEMCLI_VERIFY_IMAGE to a local Docker image ID.".to_owned());
+    } else if !cfg!(target_os = "linux") {
+        lines.push("  [info] Native checks run only on macOS and Linux. For isolated Python or node:test checks, set TOTEMCLI_VERIFY_IMAGE to a local Docker image ID.".to_owned());
     }
 
     lines.push(String::new());

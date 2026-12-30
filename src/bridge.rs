@@ -46,7 +46,8 @@ pub fn capabilities() -> Value {
         },
         "edits":{"maxFiles":8,"maxFileBytes":crate::workspace::MAX_FILE,"maxEdits":crate::workspace::MAX_EDITS},
         "verifier":{
-            "nativeMacOS":cfg!(target_os = "macos"),"localDocker":cfg!(unix),
+            "nativeMacOS":cfg!(target_os = "macos"),"nativeLinux":cfg!(target_os = "linux"),
+            "localDocker":cfg!(unix),
             "nodeMinimumMajor":24
         }
     })

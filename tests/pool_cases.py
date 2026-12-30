@@ -9,6 +9,8 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from sandbox import NATIVE
+
 
 class Worker(BaseHTTPRequestHandler):
     def log_message(self, *_):
@@ -737,7 +739,7 @@ class PoolTests:
         self.assertNotIn("checkout fee", str(fast.calls[-1]))
         self.quit(m, p)
 
-    @unittest.skipUnless(sys.platform == "darwin", "isolated verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_auto_verified_review_discloses_status_without_private_inputs(self):
         m, p, ask, reviewer, builder = self.start_pool()
         ask("/pool @fast role=review")
@@ -765,7 +767,7 @@ class PoolTests:
         self.assertNotIn("passed", data()["verification"])
         self.quit(m, p)
 
-    @unittest.skipUnless(sys.platform == "darwin", "isolated verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_auto_new_checks_cannot_inherit_an_earlier_pass(self):
         m, p, ask, reviewer, builder = self.start_pool()
         ask("/pool @fast role=review")

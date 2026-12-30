@@ -2,8 +2,9 @@
 import json
 import select
 import subprocess
-import sys
 import unittest
+
+from sandbox import NATIVE
 
 
 class Peer:
@@ -197,7 +198,7 @@ class BridgeTests:
         self.assertFalse((self.root / "new.py").exists())
         self.assertFalse(self.server.calls)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_json_verification_includes_private_guard_without_exposing_it(self):
         source = self.root / "calc.py"
         source.write_text("def gap(a,b): return a - b\n")
@@ -281,7 +282,7 @@ class BridgeTests:
         self.assertEqual(json.loads(envelope["content"][0]["text"])["files"][0]["text"],
                          self.original)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_mcp_bridge_private_checks_and_stale_inputs(self):
         (self.root / "calc.py").write_text("def gap(x,y): return x - y\n")
         (self.root / "check.py").write_text("from calc import gap\nassert gap(1,3)==2\n")
@@ -394,7 +395,7 @@ class BridgeTests:
         self.assertEqual(len(self.server.calls), 1)
         self.server.release.set()
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_acp_bridge_solve_returns_diff_without_writing(self):
         path = self.root / "calc.py"
         original = "def add(x,y): return x - y\n"

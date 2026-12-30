@@ -28,6 +28,7 @@ from node_cases import NodeTests
 from pool_cases import PoolTests
 from preferences import Preferences
 from provider_cases import ProviderTests
+from sandbox import NATIVE
 
 
 # Preserve the launcher symlink when testing an installed npm package.
@@ -505,7 +506,7 @@ class Terminal(Preferences, PoolTests, McpTests, NodeTests, BridgeTests, Provide
         self.assertEqual(self.file.read_text(), "my newer work\n")
         self.quit(m, p)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_auto_edits_write_after_successful_swarm_and_guard(self):
         del self.env["TOTEMCLI_PERMISSIONS"]
         bins, m, p, ask = self.handoff_fixture()
@@ -526,7 +527,7 @@ class Terminal(Preferences, PoolTests, McpTests, NodeTests, BridgeTests, Provide
         self.assertIn("left + right", self.file.read_text())
         self.quit(master, proc)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_named_pair_working_together_verifies_the_edit_and_respects_permissions(self):
         bins, m, p, ask = self.handoff_fixture()
         path = self.root / "maths.py"
@@ -879,10 +880,12 @@ class Terminal(Preferences, PoolTests, McpTests, NodeTests, BridgeTests, Provide
         env = dict(self.env, HOME=str(home), PATH=f"{home}:/usr/bin:/bin")
         proc = self.run_doctor(env)
         self.assertEqual(proc.returncode, 0, proc.stdout)
-        if sys.platform == "darwin":
+        if NATIVE:
             self.assertIn("[info] pytest", proc.stdout)
         else:
-            self.assertIn("only on macOS", proc.stdout)
+            self.assertIn("[info] bubblewrap", proc.stdout)
+        if sys.platform == "linux":
+            self.assertEqual("[PASS] bubblewrap" in proc.stdout, NATIVE)
         self.assertFalse((home / ".totemcode").exists())
         self.assertFalse(self.server.calls)
 
@@ -968,7 +971,7 @@ class Terminal(Preferences, PoolTests, McpTests, NodeTests, BridgeTests, Provide
                     with self.assertRaises(ProcessLookupError):
                         os.kill(pid, 0)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_check_setup_and_diagnostics_stay_local(self):
         source = self.root / "maths.py"
         source.write_text("def add(left,right): return left - right\n")
@@ -988,7 +991,7 @@ class Terminal(Preferences, PoolTests, McpTests, NodeTests, BridgeTests, Provide
         self.assertNotIn("local-only-value", str(self.server.calls))
         self.assertIn("AssertionError", str(self.server.calls))
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_repair_focus_follows_the_failing_visible_assertion_only(self):
         path = self.root / "solution.py"
         path.write_text("def solve(x):\n    return x - 1\n")
@@ -1009,7 +1012,7 @@ class Terminal(Preferences, PoolTests, McpTests, NodeTests, BridgeTests, Provide
         self.assertNotIn("920", str(requests))
         self.assertNotIn("private.py", str(requests))
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_repair_categorizes_type_errors_without_sending_runtime_values(self):
         source = self.root / "maths.py"
         checks = self.root / "checks.py"
@@ -1241,7 +1244,7 @@ else:
         ask()
         return bins, m, p, ask
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_conversational_review_carries_the_decision_and_a_draft(self):
         bins, m, p, ask = self.discussion_fixture()
         query = "working on maths.py. should we add both numbers?"
@@ -1289,7 +1292,7 @@ else:
         self.assertIn("left + right", (self.root / "maths.py").read_text())
         self.quit(m, p)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_conversational_review_explicit_and_automatic(self):
         bins, m, p, ask = self.discussion_fixture()
         self.assertIn("Which file", ask("go ahead and have someone else review it"))
@@ -1318,7 +1321,7 @@ else:
         self.assertEqual(len((bins / "requests").read_text().splitlines()), 8)
         self.quit(m, p)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_feature_from_chat_with_green_tests_and_a_saved_review(self):
         bins, m, p, ask = self.discussion_fixture("--session", "green")
         path = self.root / "maths.py"
@@ -1380,7 +1383,7 @@ else:
         self.assertEqual(len((bins / "requests").read_text().splitlines()), 6)
         self.quit(m, p)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_handoff_backup_only_retries_exhausted_phase(self):
         for phase, expected in [("review_limit", ["codex", "codex", "claude"]),
                                 ("review_limit", ["claude", "claude", "codex"]),
@@ -1411,7 +1414,7 @@ else:
                 self.assertIn(backup + " answered", ask("which files changed?"))
                 case.quit(m, p)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_review_pause_is_not_an_approval_even_after_restart(self):
         del self.env["TOTEMCLI_PERMISSIONS"]
         bins, m, p, ask = self.handoff_fixture("--session", "pause", "--backup", "off")
@@ -1443,7 +1446,7 @@ else:
         self.assertEqual(log.count("original_failure"), 1)
         self.quit(m, p)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_named_review_stays_pinned_when_rate_limited(self):
         bins, m, p, ask = self.handoff_fixture("--backup", "auto")
         limit = bins / "claude.review_limit"
@@ -1476,7 +1479,7 @@ else:
         self.assertIn("codex answered", ask("hello"))
         self.quit(m, p)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_plain_language_swarm_hands_off_verified_patch_once(self):
         self.env.pop("NO_COLOR")
         self.env["TOTEMCLI_MOTION"] = "off"
@@ -1508,7 +1511,7 @@ else:
         self.assertIn("left + right", (self.root / "maths.py").read_text())
         self.quit(m, p)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_conversational_review_confirmation_is_local_and_stale_safe(self):
         bins, m, p, ask = self.handoff_fixture()
         self.assertIn("Apply this change?", ask("ok can u fix maths.py with a swarm"))
@@ -1526,7 +1529,7 @@ else:
         self.assertEqual(len((bins / "requests").read_text().splitlines()), 4)
         self.quit(m, p)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_conversational_review_one_revision_retested_and_reviewed(self):
         bins, m, p, ask = self.handoff_fixture()
         (bins / "codex.verdict").write_text(json.dumps({
@@ -1555,7 +1558,7 @@ else:
         self.assertIn("right + left", (self.root / "maths.py").read_text())
         self.quit(m, p)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_conversational_review_veto_is_bounded_and_private(self):
         del self.env["TOTEMCLI_PERMISSIONS"]
         bins, m, p, ask = self.handoff_fixture()
@@ -1573,7 +1576,7 @@ else:
         self.assertIn("left - right", (self.root / "maths.py").read_text())
         self.quit(m, p)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_conversational_review_can_expand_long_changes(self):
         self.env.pop("NO_COLOR")
         self.env["TOTEMCLI_MOTION"] = "off"
@@ -1634,7 +1637,7 @@ else:
             self.assertNotIn("numbered 119", str(messages))
         self.quit(m, p)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_plain_language_swarm_blocks_rejected_or_invalid_reviews(self):
         del self.env["TOTEMCLI_PERMISSIONS"]
         bins, m, p, ask = self.handoff_fixture()
@@ -1656,7 +1659,7 @@ else:
         self.assertEqual(len((bins / "requests").read_text().splitlines()), 5)
         self.quit(m, p)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_malformed_review_can_only_retry_the_saved_diff(self):
         self.env["TOTEMCLI_PERMISSIONS"] = "auto"
         bins, m, p, ask = self.handoff_fixture("--session", "invalid", "--backup", "auto")
@@ -1694,7 +1697,7 @@ else:
         self.assertIn("Applied", ask("yes"))
         self.quit(m, p)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_plain_language_swarm_discovers_files_and_stops_queued_review(self):
         bins, m, p, ask = self.discussion_fixture()
         (bins / "codex.hold").touch()
@@ -1983,7 +1986,7 @@ time.sleep(12)
         self.assertEqual(len(self.server.calls), 2)
         self.quit(master, proc)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_verified_batch_candidates_export_and_resume_without_worker_calls(self):
         self.env["HOME"] = str(self.root.parent)
         self.server.candidates = {
@@ -2049,7 +2052,7 @@ time.sleep(12)
         self.assertEqual(self.file.read_text(), "red\nunchanged\nblue\n")
         self.assertEqual(len(self.server.calls), 1)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_summon_verified_repair_does_not_change_the_saved_team(self):
         bins = self.mock_native_pair()
         (self.root / "maths.py").write_text("def add(left, right): return left - right\n")
@@ -2180,7 +2183,7 @@ time.sleep(12)
             expected = [model, "coder"] if switch else [model]
             self.assertEqual([c[1]["model"] for c in self.server.calls], expected)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_auto_repair_switch_keeps_the_private_guard_local(self):
         bins = self.mock_native_pair()
         (bins / "codex.mode").write_text("quota")
@@ -2412,7 +2415,7 @@ time.sleep(12)
         )
         self.assertNotIn("untracked sample", str(data))
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_large_project_keeps_forwarding_modules_read_only(self):
         for n in range(9):
             text = (
@@ -2477,7 +2480,7 @@ time.sleep(12)
         self.assertNotIn("No other edits", str(self.server.calls[-1]))
         self.quit(master, proc)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_local_plan_trace_and_revalidated_fix(self):
         (self.root / "test_calc.py").write_text(
             "from calc import add\nassert add(2,3)==5\n"
@@ -2515,7 +2518,7 @@ time.sleep(12)
         self.assertEqual(len(self.server.calls), 2)
         self.assertIn("left - right", (self.root / "calc.py").read_text())
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_project_creation_checks_and_no_clobber(self):
         self.env["HOME"] = str(self.root.parent)
         for name, text in {
@@ -2566,7 +2569,7 @@ time.sleep(12)
         self.assertEqual(len(self.server.calls), 1)
         self.quit(master, proc)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_scoped_cargo_project_and_unrunnable_manifests(self):
         (self.root / "src").mkdir()
         (self.root / "tests").mkdir()
@@ -2608,7 +2611,7 @@ time.sleep(12)
         self.assertFalse((self.root / "target").exists())
 
     @unittest.skipUnless(
-        sys.platform == "darwin" and shutil.which("pytest"), "macOS and pytest"
+        NATIVE and shutil.which("pytest"), "native verifier and pytest"
     )
     def test_explicit_pytest_parametrization_and_setup_errors(self):
         self.env["PATH"] = (
@@ -2660,7 +2663,7 @@ time.sleep(12)
         self.assertLess(len(failed.stderr), 600)
         self.assertFalse(self.server.calls)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_unrunnable_dependencies_do_not_dispatch(self):
         flags = [
             "--file",
@@ -2689,7 +2692,7 @@ time.sleep(12)
             self.run_cli(*flags, success=False)
         self.assertFalse(self.server.calls)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_inherited_unittest_mixed_with_passing_assertion(self):
         source = self.root / "labels.py"
         entry = self.root / "checks.py"
@@ -2724,7 +2727,7 @@ time.sleep(12)
         source.write_text("def label(n):return str(n)\n")
         self.run_cli(*flags, "--check", success=False)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_candidate_evidence_guards_and_ambiguous_choices(self):
         del self.env["TOTEMCLI_PERMISSIONS"]
         self.server.candidates = {
@@ -2848,7 +2851,7 @@ time.sleep(12)
         self.assertEqual(saved["operation"], "idle")
         self.assertEqual(len(self.server.calls), 3)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_incomplete_race_never_automatically_selects_a_winner(self):
         code = self.root / "maths.py"
         original = "def add(left,right): return left - right\n"
@@ -2939,7 +2942,7 @@ time.sleep(12)
         self.run_cli("--resume", "memory", "private", success=False)
         self.assertEqual(len(self.server.calls), 3)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_function_retry_keeps_the_contract_and_discards_failed_bodies(self):
         original = "def add(left,right):\n    return left - right\n"
         source = self.root / "maths.py"
@@ -2974,7 +2977,7 @@ time.sleep(12)
         self.assertEqual(source.read_text(), original)
         self.assertNotIn("31,13", str(self.server.calls))
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_invalid_function_reply_recovers_with_exact_edit(self):
         original = "def add(left,right):\n    return left - right\n"
         (self.root / "maths.py").write_text(original)
@@ -2990,7 +2993,7 @@ time.sleep(12)
         self.assertIn("before and after", system["content"])
         self.assertEqual(json.loads(user["content"])["file"]["text"], original)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_equivalent_failed_edits_are_only_checked_once(self):
         source = self.root / "maths.py"
         original = "def add(left,right): return left - right\n"
@@ -3017,7 +3020,7 @@ time.sleep(12)
         retry = json.loads(self.server.calls[1][1]["messages"][-1]["content"])["retry"]
         self.assertIn("different edit", retry["instruction"])
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_retry_pair_and_saved_diff(self):
         self.env["HOME"] = str(self.root.parent)
         del self.env["TOTEMCODE_ROUTER_URL"]
@@ -3088,7 +3091,7 @@ time.sleep(12)
         self.run_cli("@auto fix Rust")
         self.assertEqual(self.server.calls[-2][1]["model"], "personal")
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_broken_check_stops_before_routing_and_can_be_fixed(self):
         (self.root / "maths.py").write_text(
             "def add(left,right): return left - right\n"
@@ -3135,7 +3138,7 @@ time.sleep(12)
         self.assertIn("expected.py changed", prompt("/apply"))
         self.quit(master, proc)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_modified_inputs_stop_dispatch_and_retries(self):
         code = self.root / "maths.py"
         checks = self.root / "checks.py"
@@ -3153,7 +3156,7 @@ time.sleep(12)
         self.assertEqual(len(self.server.calls), 1)
         self.assertEqual(code.read_text(), "# changed by the user\n")
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_check_pending_grades_preview_and_remembers_failure(self):
         self.env["HOME"] = str(self.root.parent)
         source = self.root / "maths.py"
@@ -3189,7 +3192,7 @@ time.sleep(12)
         self.assertEqual(len(self.server.calls), 2)
         self.quit(master, proc)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_multi_file_solve_verifies_combined_result_then_resumes_and_applies(self):
         self.env["HOME"] = str(self.root.parent)
         source = self.root / "maths.py"
@@ -3244,7 +3247,7 @@ time.sleep(12)
         self.quit(master, proc)
         self.assertEqual(len(self.server.calls), 3)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_nested_rust_project_with_held_out_checks(self):
         self.server.edits = [
             [
@@ -3514,7 +3517,7 @@ child.wait()
         self.assertIn("Codex CLI", prompt("/status"))
         self.quit(master, proc)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_direct_cli_pair_is_opt_in_and_excluded_from_auto(self):
         self.env.pop("TOTEMCODE_AGENTS")
         bin_dir = self.root.parent / "bin"
@@ -3608,7 +3611,7 @@ else:
         self.assertFalse(self.benchmark("--router", success=False))
         self.assertEqual(len(self.server.calls), 12)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_comparison_uses_same_worker_and_grades_all_three_arms(self):
         # The entire subprocess tree sees only our fake adapter and two local tools.
         bin_dir = self.root.parent / "bin"
@@ -3985,7 +3988,7 @@ else:
         self.assertEqual(parts[1]["type"], "image_url")
         self.quit(master, proc)
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    @unittest.skipUnless(NATIVE, "native verifier")
     def test_code_output_shows_visible_checks_only(self):
         del self.env["NO_COLOR"]
         (self.root / "maths.py").write_text("def add(left,right):return left - right\n")

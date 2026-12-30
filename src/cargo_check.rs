@@ -5,12 +5,20 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{collections::BTreeSet, path::Path};
 
-pub(super) async fn run(work: &Path, root: &Path, cc: &Path, sdk: &Path) -> Result<Check> {
+pub(super) async fn run(work: &Path, root: &Path, cc: &Path, sdk: Option<&Path>) -> Result<Check> {
     let build = work.join(".build");
     let target = build.join("target");
-    let mut cargo = isolated(work, &root.join("bin/cargo"), root, Some(cc));
+    let locked = work.join("Cargo.lock").is_file();
+    if cfg!(target_os = "linux") && !locked {
+        // Cargo writes this file. bubblewrap can only make an existing one
+        // writable while the rest of the folder stays read-only.
+        std::fs::File::create_new(work.join("Cargo.lock"))?;
+    }
+    let mut cargo = isolated(work, &root.join("bin/cargo"), root, Some(cc))?;
+    if let Some(sdk) = sdk {
+        cargo.env("SDKROOT", sdk);
+    }
     cargo
-        .env("SDKROOT", sdk)
         .env("RUSTC", root.join("bin/rustc"))
         .env("CARGO_HOME", build.join("home"))
         .env("CARGO_INCREMENTAL", "0")
@@ -27,7 +35,7 @@ pub(super) async fn run(work: &Path, root: &Path, cc: &Path, sdk: &Path) -> Resu
             "--target-dir",
         ])
         .arg(&target);
-    if work.join("Cargo.lock").is_file() {
+    if locked {
         cargo.arg("--locked");
     }
     let compiled = capture(&mut cargo, 101, Proof::Cargo).await?;
@@ -46,6 +54,12 @@ pub(super) async fn run(work: &Path, root: &Path, cc: &Path, sdk: &Path) -> Resu
     let mut binaries = BTreeSet::new();
     for line in compiled.output.lines() {
         let event: Value = serde_json::from_str(line)?;
+        // The macOS profile cannot start one. Refuse the result elsewhere,
+        // since a build script can write to the folder with the test binaries.
+        ensure!(
+            event["reason"] != "build-script-executed",
+            "Cargo setup failed. Build scripts are not supported in isolated checks."
+        );
         if event["reason"] == "compiler-artifact"
             && event["profile"]["test"] == true
             && let Some(path) = event["executable"].as_str()
@@ -64,7 +78,7 @@ pub(super) async fn run(work: &Path, root: &Path, cc: &Path, sdk: &Path) -> Resu
     );
     let mut total = 0;
     for bin in binaries {
-        let mut runner = isolated(work, &bin, work, None);
+        let mut runner = isolated(work, &bin, work, None)?;
         let outcome = capture(runner.arg("--test-threads=1"), 101, Proof::CargoTest).await?;
         if !outcome.passed {
             return Ok(outcome);
