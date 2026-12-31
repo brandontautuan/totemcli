@@ -468,6 +468,15 @@ impl Session {
                     format!("Switch to {next} context"),
                     format!("/context {next}"),
                 );
+                let next_thinking = match self.state.settings.thinking {
+                    crate::continuity::Thinking::Low => "medium",
+                    crate::continuity::Thinking::Medium => "high",
+                    crate::continuity::Thinking::High => "low",
+                };
+                menu.add(
+                    format!("Thinking effort · switch to {next_thinking}"),
+                    format!("/thinking {next_thinking}"),
+                );
                 if self.state.settings.auto_backup || !self.state.settings.backup.is_empty() {
                     menu.add("Turn backup off", "/backup off");
                 } else {
@@ -606,9 +615,10 @@ impl Session {
             edit_label(self.state.settings.ask_edits)
         );
         println!(
-            "  Agent · {} · {} context",
+            "  Agent · {} · {} context · thinking {}",
             self.agent_label(),
-            self.state.settings.window.name()
+            self.state.settings.window.name(),
+            self.state.settings.thinking.name()
         );
         println!("  {}", self.memory_status());
         if self.auto_review {
@@ -1421,6 +1431,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
                 | "/backup"
                 | "/context"
                 | "/compact"
+                | "/thinking"
                 | "/project"
                 | "/create"
                 | "/pytest"

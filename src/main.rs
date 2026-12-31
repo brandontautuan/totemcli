@@ -3,7 +3,7 @@ mod computer;
 mod continuity;
 mod doctor;
 mod images;
-use continuity::{Turn, Window};
+use continuity::{Thinking, Turn, Window};
 mod jobs;
 mod journal;
 mod mcp;
@@ -38,6 +38,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   --agent NAME     Set the default profile for this run · solo, auto or a name
   --backup MODE    auto, off or a specific backup model (scripts default to off)
   --context MODE   Keep lean, balanced or deep chat history
+  --thinking MODE  Reasoning effort · low (default), medium or high
   --computer MODE  macOS desktop · doctor, apps, state APP or mcp --app APP
   --mcp            Serve selected files, checks and patch previews over MCP stdio
   --acp            Serve an ACP v1 editor session on stdio with --model NAME
@@ -89,6 +90,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /default [NAME]  Save the active setup or select and save an agent · clear resets
   /backup [MODE]   Check backup · auto, off, MODEL or @profile · /default saves
   /context [MODE]  Show worker context or choose lean, balanced or deep
+  /thinking [MODE] Show reasoning effort or choose low, medium or high
   /compact         Keep the goal, recent instruction and one short exchange
   /switch MODEL    Carry compact context to a different worker
   /find TEXT       Find tracked files locally
@@ -636,6 +638,17 @@ impl Session {
                 }
                 self.context_status();
             }
+            "/thinking" => {
+                if !arg.is_empty() {
+                    let thinking = Thinking::parse(arg)?;
+                    self.state.settings.thinking = thinking;
+                    self.provider.set_thinking(thinking);
+                }
+                println!(
+                    "  Thinking {} · /thinking low|medium|high",
+                    self.state.settings.thinking.name()
+                );
+            }
             "/switch" => {
                 let model = self.backup_model(arg)?;
                 self.handoff(model, String::new());
@@ -739,7 +752,7 @@ impl Session {
             "/settings" => {
                 self.status();
                 println!(
-                    "  /model    /connect    /agent    /context    /backup auto|off    /default to save"
+                    "  /model    /connect    /agent    /context    /thinking    /backup auto|off    /default to save"
                 );
             }
             "/status" => self.status(),
@@ -1688,6 +1701,7 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
     let mut agent = None;
     let mut backup = None;
     let mut window = None;
+    let mut thinking = None;
     let mut file = None;
     let mut added = Vec::new();
     let mut created = Vec::new();
@@ -1730,6 +1744,11 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
             "--context" => {
                 window = Some(Window::parse(
                     &args.next().context("Expected lean, balanced or deep")?,
+                )?)
+            }
+            "--thinking" => {
+                thinking = Some(Thinking::parse(
+                    &args.next().context("Expected low, medium or high")?,
                 )?)
             }
             "--mcp" | "--acp" => {
@@ -1834,6 +1853,7 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
                 && agent.is_none()
                 && backup.is_none()
                 && window.is_none()
+                && thinking.is_none()
                 && goal.is_empty(),
             "Use a single selected model and file scope for --json, --mcp or --acp."
         );
@@ -1965,6 +1985,7 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
                 && agent.is_none()
                 && backup.is_none()
                 && window.is_none()
+                && thinking.is_none()
                 && goal.is_empty()
                 && !fallback
                 && team.is_none()
@@ -2167,6 +2188,9 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
     if let Some(window) = window {
         session.state.settings.window = window;
     }
+    if let Some(thinking) = thinking {
+        session.state.settings.thinking = thinking;
+    }
     if let Some((id, resume)) = named {
         session.journal = Some(Journal::open(
             &id,
@@ -2184,6 +2208,9 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
             session.checkpoint("idle")?;
         }
     }
+    session
+        .provider
+        .set_thinking(session.state.settings.thinking);
     if diff {
         return session.diff();
     }

@@ -341,6 +341,12 @@ pub(crate) fn stored() -> Result<Vec<Spec>> {
 }
 
 impl Pool {
+    pub fn set_thinking(&mut self, thinking: crate::continuity::Thinking) {
+        for member in &mut self.members {
+            member.client.thinking = thinking;
+        }
+    }
+
     pub fn load() -> Result<Self> {
         let mut pool = Self::default();
         for spec in stored()? {

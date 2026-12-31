@@ -36,8 +36,7 @@ fn claude_verdict(text: &str) -> Result<String> {
 
 pub fn describe(model: &str) -> String {
     let suffix = match Adapter::from_model(model) {
-        Some(Adapter::Codex) if model == "codex" => " (CLI default, low effort)",
-        Some(Adapter::Codex) => " (low effort)",
+        Some(Adapter::Codex) if model == "codex" => " (CLI default)",
         Some(adapter) if model == adapter.id() => " (CLI default)",
         _ => "",
     };
@@ -440,6 +439,7 @@ impl Adapter {
         images: &[crate::images::Image],
         output: Output,
         limit: usize,
+        thinking: crate::continuity::Thinking,
     ) -> Result<String> {
         let label = self.label();
         let exe = self.executable().with_context(|| {
@@ -480,7 +480,7 @@ impl Adapter {
                 ]);
             }
             Self::Codex => {
-                configure_codex(&mut cmd);
+                configure_codex(&mut cmd, thinking);
                 if events {
                     cmd.arg("--json");
                     reply::stage("Starting");
@@ -697,7 +697,7 @@ fn finish_codex(mut worker: Worker, dir: tempfile::TempDir) {
     });
 }
 
-fn configure_codex(cmd: &mut Command) {
+fn configure_codex(cmd: &mut Command, thinking: crate::continuity::Thinking) {
     cmd.args([
         "exec",
         "--ephemeral",
@@ -709,7 +709,11 @@ fn configure_codex(cmd: &mut Command) {
         "never",
     ]);
     restricted_features(cmd);
-    cmd.args(["-c", "model_reasoning_effort=\"low\""]);
+    cmd.arg("-c").arg(reasoning_effort(thinking));
+}
+
+pub(crate) fn reasoning_effort(thinking: crate::continuity::Thinking) -> String {
+    format!("model_reasoning_effort=\"{}\"", thinking.name())
 }
 
 pub(crate) fn restricted_features(cmd: &mut Command) {
@@ -731,4 +735,40 @@ pub(crate) fn restricted_features(cmd: &mut Command) {
         "-c",
         "project_doc_max_bytes=0",
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::continuity::Thinking;
+
+    #[test]
+    fn codex_config_carries_the_chosen_effort() {
+        assert_eq!(Thinking::default(), Thinking::Low);
+        assert_eq!(
+            reasoning_effort(Thinking::Low),
+            "model_reasoning_effort=\"low\""
+        );
+        assert_eq!(
+            reasoning_effort(Thinking::Medium),
+            "model_reasoning_effort=\"medium\""
+        );
+        assert_eq!(
+            reasoning_effort(Thinking::High),
+            "model_reasoning_effort=\"high\""
+        );
+        let mut cmd = Command::new("codex");
+        configure_codex(&mut cmd, Thinking::High);
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let at = args
+            .iter()
+            .position(|a| a == "model_reasoning_effort=\"high\"")
+            .expect("effort config missing");
+        assert_eq!(args[at - 1], "-c");
+        assert!(!args.contains(&reasoning_effort(Thinking::Low)));
+    }
 }

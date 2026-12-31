@@ -121,6 +121,7 @@ pub struct Provider {
     pub base: String,
     pub pool: pool::Pool,
     pub(super) keyless: bool,
+    pub thinking: crate::continuity::Thinking,
     connection: Option<connection::ApiKey>,
     pub router: Option<String>,
     tunnel: Option<tunnel::Tunnel>,
@@ -192,10 +193,17 @@ impl Provider {
             base: String::new(),
             pool: pool::Pool::default(),
             keyless: true,
+            thinking: crate::continuity::Thinking::default(),
             connection: None,
             router: None,
             tunnel: None,
         }
+    }
+
+    /// Switch reasoning effort for this provider and its pooled workers.
+    pub fn set_thinking(&mut self, thinking: crate::continuity::Thinking) {
+        self.thinking = thinking;
+        self.pool.set_thinking(thinking);
     }
 
     pub fn lazy_aws(&mut self) -> Result<()> {
@@ -367,7 +375,7 @@ impl Provider {
                 Duration::from_secs(300),
                 wait_for(
                     adapter.label(),
-                    adapter.run(model, messages, images, output, LIMIT),
+                    adapter.run(model, messages, images, output, LIMIT, self.thinking),
                 ),
             )
             .await
