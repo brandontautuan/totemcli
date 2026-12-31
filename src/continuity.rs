@@ -42,7 +42,7 @@ impl Window {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub agent: String,
@@ -52,6 +52,22 @@ pub struct Settings {
     pub window: Window,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub native_models: std::collections::BTreeMap<String, String>,
+    // Automatic compaction on a context limit is on unless the user opts out.
+    pub auto_compact: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            agent: String::new(),
+            backup: String::new(),
+            auto_backup: false,
+            ask_edits: false,
+            window: Window::default(),
+            native_models: std::collections::BTreeMap::new(),
+            auto_compact: true,
+        }
+    }
 }
 
 impl Settings {
@@ -265,6 +281,20 @@ fn compact_keeps_the_newest_question_and_both_ends_of_a_long_answer() {
     assert!(state.history_bytes() <= Window::Lean.budget().1);
 }
 
+#[test]
+fn auto_compact_is_on_by_default_and_opt_out_disables_it() {
+    assert!(Settings::default().auto_compact);
+    // A saved settings blob from before this field existed keeps it on.
+    let saved: Settings = serde_json::from_str(r#"{"agent":"solo"}"#).unwrap();
+    assert!(saved.auto_compact);
+    // Only a context limit with history is compacted, and only once per turn.
+    assert!(should_auto_compact(Limit::Context, true, false, 3));
+    assert!(!should_auto_compact(Limit::Context, false, false, 3));
+    assert!(!should_auto_compact(Limit::Context, true, true, 3));
+    assert!(!should_auto_compact(Limit::Context, true, false, 2));
+    assert!(!should_auto_compact(Limit::Usage, true, false, 3));
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Limit {
     Usage,
@@ -337,6 +367,13 @@ pub struct Turn {
     fixed: bool,
     pooled_auto: bool,
     pub pooled_context: bool,
+    auto_compacted: bool,
+}
+
+// One automatic compaction per turn: only on a context limit, only when the
+// user has not turned it off, and only while there is history to drop.
+fn should_auto_compact(limit: Limit, enabled: bool, compacted: bool, messages: usize) -> bool {
+    enabled && !compacted && limit == Limit::Context && messages > 2
 }
 
 impl Turn {
@@ -404,6 +441,7 @@ impl Turn {
             fixed,
             next: None,
             mcp_handoff: None,
+            auto_compacted: false,
         }
     }
     pub fn compacted(&self) -> bool {
@@ -450,10 +488,45 @@ impl Turn {
             &session.images,
         )
         .await;
-        let error = match first {
+        let mut error = match first {
             Ok(answer) => return Ok(answer),
             Err(error) => error,
         };
+        // Automatic compaction: on a context limit, drop old exchanges, keep
+        // the system prompt and the current question, and retry the same
+        // worker once before any handoff or error.
+        if let Some(&Limit::Context) = error.downcast_ref::<Limit>()
+            && should_auto_compact(
+                Limit::Context,
+                session.state.settings.auto_compact,
+                self.auto_compacted,
+                messages.len(),
+            )
+        {
+            self.auto_compacted = true;
+            let last = messages.pop().context("Missing worker request")?;
+            let system = messages.remove(0);
+            State::trim_pairs(&mut messages, Window::Lean);
+            messages.insert(0, system);
+            messages.push(last);
+            eprintln!("  Context limit · compacted chat · retrying");
+            match Self::request(
+                session,
+                self.model(primary),
+                agent.filter(|_| self.model(primary) == primary),
+                &mut messages,
+                output,
+                &session.images,
+            )
+            .await
+            {
+                Ok(answer) => return Ok(answer),
+                Err(next) if next.downcast_ref::<Limit>() == Some(&Limit::Context) => {
+                    error = next
+                }
+                Err(next) => return Err(next),
+            }
+        }
         let Some(&limit) = error.downcast_ref::<Limit>() else {
             return Err(error);
         };

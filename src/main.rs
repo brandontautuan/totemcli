@@ -90,6 +90,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /backup [MODE]   Check backup · auto, off, MODEL or @profile · /default saves
   /context [MODE]  Show worker context or choose lean, balanced or deep
   /compact         Keep the goal, recent instruction and one short exchange
+  --no-auto-compact Stop compacting and retrying automatically on a context limit
   /switch MODEL    Carry compact context to a different worker
   /find TEXT       Find tracked files locally
   /plan TASK       Preview a Python, Rust, JavaScript or TypeScript repair locally
@@ -636,6 +637,22 @@ impl Session {
                 }
                 self.context_status();
             }
+            "/auto-compact" => {
+                match arg {
+                    "on" => self.state.settings.auto_compact = true,
+                    "off" => self.state.settings.auto_compact = false,
+                    "" | "status" => {}
+                    _ => bail!("Use /auto-compact on, off or status."),
+                }
+                println!(
+                    "  Auto-compact on a context limit is {}. /default saves this choice.",
+                    if self.state.settings.auto_compact {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                );
+            }
             "/switch" => {
                 let model = self.backup_model(arg)?;
                 self.handoff(model, String::new());
@@ -739,7 +756,7 @@ impl Session {
             "/settings" => {
                 self.status();
                 println!(
-                    "  /model    /connect    /agent    /context    /backup auto|off    /default to save"
+                    "  /model    /connect    /agent    /context    /auto-compact    /backup auto|off    /default to save"
                 );
             }
             "/status" => self.status(),
@@ -1699,6 +1716,7 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
     let mut fix = false;
     let mut goal = String::new();
     let mut fallback = false;
+    let mut auto_compact = true;
     let mut check = false;
     let mut route = false;
     let mut named = None;
@@ -1766,6 +1784,7 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
                 );
             }
             "--fallback-solo" => fallback = true,
+            "--no-auto-compact" => auto_compact = false,
             "--check" => check = true,
             "--route" => route = true,
             "--aws" => aws = true,
@@ -2141,6 +2160,7 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
                 session.state.settings.auto_backup = settings.auto_backup;
                 session.state.settings.ask_edits = settings.ask_edits;
                 session.state.settings.backup = settings.backup;
+                session.state.settings.auto_compact = settings.auto_compact;
             }
             Ok(_) => {}
             Err(e) => startup_warning = Some(format!("  Ignoring saved model · {e}")),
@@ -2166,6 +2186,10 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
     }
     if let Some(window) = window {
         session.state.settings.window = window;
+    }
+    // The flag wins over a saved default, the same way --backup does.
+    if !auto_compact {
+        session.state.settings.auto_compact = false;
     }
     if let Some((id, resume)) = named {
         session.journal = Some(Journal::open(

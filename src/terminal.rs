@@ -468,6 +468,14 @@ impl Session {
                     format!("Switch to {next} context"),
                     format!("/context {next}"),
                 );
+                menu.add(
+                    if self.state.settings.auto_compact {
+                        "Turn auto-compact off"
+                    } else {
+                        "Turn auto-compact on"
+                    },
+                    "/auto-compact",
+                );
                 if self.state.settings.auto_backup || !self.state.settings.backup.is_empty() {
                     menu.add("Turn backup off", "/backup off");
                 } else {
@@ -1421,6 +1429,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
                 | "/backup"
                 | "/context"
                 | "/compact"
+                | "/auto-compact"
                 | "/project"
                 | "/create"
                 | "/pytest"
