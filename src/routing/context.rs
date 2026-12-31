@@ -24,6 +24,12 @@ pub(crate) struct Activity {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<serde_json::Value>,
 }
+fn matches_task_path(word: &str, path: &str) -> bool {
+    word.trim_start_matches(['`', '"', '\'', '('])
+        .trim_end_matches(['`', '"', '\'', ',', '!', '?', ')', '.', ':', ';'])
+        .trim_start_matches("./")
+        == path.trim_start_matches("./")
+}
 
 impl State {
     // A review can move through multiple workers before the user requests
@@ -106,14 +112,7 @@ impl State {
             .chain(&self.added)
             .take(8)
             .enumerate()
-            .filter(|(_, path)| {
-                task.split_whitespace().any(|w| {
-                    w.trim_matches(['`', '"', '\'', ',', '!', '?', '(', ')'])
-                        .trim_end_matches('.')
-                        .trim_start_matches("./")
-                        == path.trim_start_matches("./")
-                })
-            })
+            .filter(|(_, path)| task.split_whitespace().any(|w| matches_task_path(w, path)))
             .fold(0, |mask, (i, _)| mask | 1 << i)
     }
 
@@ -437,5 +436,21 @@ impl Session {
                 show(&m.agent, Some(m));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches_task_path;
+
+    #[test]
+    fn matches_paths_with_trailing_punctuation() {
+        assert!(matches_task_path("`src/main.rs`.", "src/main.rs"));
+        assert!(matches_task_path("(src/main.rs).", "src/main.rs"));
+        assert!(matches_task_path("./src/main.rs:", "src/main.rs"));
+    }
+    #[test]
+    fn rejects_different_paths() {
+        assert!(!matches_task_path("src/other.rs.", "src/main.rs"));
     }
 }
