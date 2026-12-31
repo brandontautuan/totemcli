@@ -164,13 +164,15 @@ pub fn rows(tag: ChangeTag, gutter: &str, text: &str, path: &str, columns: usize
 struct Syntax<'a> {
     rest: &'a str,
     hash_comments: Option<bool>,
+    lifetimes: bool,
     remaining: usize,
     color: u8,
 }
 
 impl<'a> Syntax<'a> {
     fn new(path: &str, text: &'a str) -> Self {
-        let hash_comments = match path.rsplit('.').next().unwrap_or("") {
+        let extension = path.rsplit('.').next().unwrap_or("");
+        let hash_comments = match extension {
             "py" | "pyi" | "rb" | "sh" | "bash" | "zsh" | "toml" | "yaml" | "yml" => Some(true),
             "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "json" | "go"
             | "c" | "h" | "cpp" | "hpp" | "swift" | "java" | "kt" | "cs" | "css" => Some(false),
@@ -179,6 +181,7 @@ impl<'a> Syntax<'a> {
         Self {
             rest: text,
             hash_comments,
+            lifetimes: extension == "rs",
             remaining: 0,
             color: 0,
         }
@@ -190,7 +193,7 @@ impl<'a> Syntax<'a> {
         while bytes > 0 {
             if self.remaining == 0 {
                 (self.remaining, self.color) = match self.hash_comments {
-                    Some(hash) => token(self.rest, hash),
+                    Some(hash) => token(self.rest, hash, self.lifetimes),
                     None => (self.rest.len(), 0),
                 };
             }
@@ -208,10 +211,27 @@ impl<'a> Syntax<'a> {
     }
 }
 
-fn token(code: &str, hash: bool) -> (usize, u8) {
+// In Rust an apostrophe also starts a lifetime or a loop label. Only a
+// character literal closes the quote right after a single character.
+fn lifetime(code: &str) -> Option<usize> {
+    let name = code.strip_prefix('\'')?;
+    let mut chars = name.chars();
+    let start = chars.next()?;
+    if !(start.is_alphabetic() || start == '_') || chars.next() == Some('\'') {
+        return None;
+    }
+    let end = name
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(name.len());
+    Some(1 + end)
+}
+
+fn token(code: &str, hash: bool, lifetimes: bool) -> (usize, u8) {
     let first = code.chars().next().unwrap();
     if (hash && first == '#') || (!hash && code.starts_with("//")) {
         (code.len(), 248)
+    } else if lifetimes && let Some(end) = lifetime(code) {
+        (end, 0)
     } else if matches!(first, '\'' | '"' | '\x60') {
         let mut escaped = false;
         let mut end = code.len();
@@ -333,6 +353,52 @@ mod tests {
         let text: String = lines.iter().map(plain).collect();
         assert_eq!(text, original);
         assert_eq!(expand_tabs("界\ta\tb"), "界  a   b");
+    }
+
+    #[test]
+    fn rust_lifetimes_and_labels_are_not_strings() {
+        const STRING: &str = "\x1b[38;5;186m";
+        let paint = |source: &str, path: &str| {
+            let lines = rows(ChangeTag::Equal, "", source, path, 120);
+            let text: String = lines.iter().map(plain).collect();
+            assert_eq!(text, source);
+            lines.iter().map(|r| r.to_string()).collect::<String>()
+        };
+        for source in [
+            "impl<'a> Syntax<'a> {",
+            "fn first<'a, T>(items: &'a [T]) -> &'a T {",
+            "    'outer: loop { break 'outer; }",
+            "    name: &'static str,",
+            "let name: &'_ str = text;",
+            "struct Row<'a>(&'a str); // can't outlive 'a",
+            "    text: &'static",
+        ] {
+            assert!(!paint(source, "src/lib.rs").contains(STRING), "{source}");
+        }
+        for (source, literals) in [
+            ("if c == 'a' || c == '界' {", vec!["'a'", "'界'"]),
+            ("let quote = '\\'';", vec!["'\\''"]),
+            (
+                "matches!(c, '_' | '\\n' | ' ')",
+                vec!["'_'", "'\\n'", "' '"],
+            ),
+            (
+                r#"fn f<'a>(s: &'a str) -> &'a str { "it's" }"#,
+                vec![r#""it's""#],
+            ),
+        ] {
+            let output = paint(source, "src/lib.rs");
+            assert_eq!(output.matches(STRING).count(), literals.len(), "{source}");
+            for literal in literals {
+                assert!(
+                    output.contains(&format!("{STRING}{literal}{RESET}")),
+                    "{source}"
+                );
+            }
+        }
+        // Only Rust has lifetimes. Other languages keep their quoted strings.
+        let output = paint("name = 'a b' + other", "x.py");
+        assert!(output.contains(&format!("{STRING}'a b'{RESET}")));
     }
 
     #[test]
