@@ -521,9 +521,7 @@ impl Turn {
             .await
             {
                 Ok(answer) => return Ok(answer),
-                Err(next) if next.downcast_ref::<Limit>() == Some(&Limit::Context) => {
-                    error = next
-                }
+                Err(next) if next.downcast_ref::<Limit>() == Some(&Limit::Context) => error = next,
                 Err(next) => return Err(next),
             }
         }
