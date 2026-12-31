@@ -1421,6 +1421,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
                 | "/backup"
                 | "/context"
                 | "/compact"
+                | "/discover"
                 | "/project"
                 | "/create"
                 | "/pytest"
@@ -1458,6 +1459,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
                     | "/fix"
                     | "/plan"
                     | "/project"
+                    | "/discover"
                     | "/trace"
             );
         if waiting && !decorated {

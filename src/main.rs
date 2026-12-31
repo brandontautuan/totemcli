@@ -1,6 +1,7 @@
 mod bridge;
 mod computer;
 mod continuity;
+mod discovery;
 mod doctor;
 mod images;
 use continuity::{Turn, Window};
@@ -22,7 +23,7 @@ mod workspace;
 use anyhow::{Context, Result, bail, ensure};
 use computer::task::{Call, Invocation};
 use provider::{Agent, Output, Provider, clean};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     env,
     io::{self, IsTerminal, Read},
@@ -45,6 +46,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   --preview        With --json, check exact edits or a Git diff from stdin without a model
   --plan TASK      Preview tracked source, regression and supporting files as JSON
   --trace          Include local imports of --file in a read-only question
+  --discover       Let the model grep, find and read this project in a question
   --fix TASK       Discover the local scope and run a verified repair
   --project        Select editable modules imported by --test for a verified repair
   --add PATH       Select up to seven more editable files alongside --file
@@ -94,6 +96,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /find TEXT       Find tracked files locally
   /plan TASK       Preview a Python, Rust, JavaScript or TypeScript repair locally
   /trace [TASK]    List related files locally or include them in one question
+  /discover on|off Let the model grep, find and read this project during questions
   /project         Select the local modules used by /test and show the scope
   /fix [TASK]      Repair the previewed scope or discover it for TASK
   /open PATH       Attach a file or use /open #1 after /find
@@ -159,6 +162,7 @@ struct Session {
     auto_review: bool,
     discussion: Option<(String, String)>,
     plan: Option<workspace::plan::Plan>,
+    discovery: discovery::Session,
 }
 
 impl Session {
@@ -912,6 +916,21 @@ impl Session {
                 }
             }
             "/route" => self.preview_route(arg).await?,
+            "/discover" => {
+                match arg {
+                    "on" => self.discovery.enabled = true,
+                    "off" => self.discovery.enabled = false,
+                    "" => {}
+                    _ => bail!("Use /discover on or /discover off."),
+                }
+                println!(
+                    "  Discovery {} · model may grep, find and read · {} calls, {} rounds, {} KiB total",
+                    if self.discovery.enabled { "on" } else { "off" },
+                    discovery::MAX_CALLS,
+                    discovery::MAX_ROUNDS,
+                    discovery::MAX_TOTAL_BYTES / 1024
+                );
+            }
             "/summon" => return self.ask(line, false, true, false).await,
             "/trace" => return self.ask(arg, false, true, true).await,
             "/edit" => return self.ask(arg, true, true, false).await,
@@ -1276,6 +1295,14 @@ impl Session {
         } else if desktop && (!attached || named_app.is_some()) {
             system.push_str(computer::task::OFFER);
             Output::WithTools
+        } else if tools
+            && self.discovery.enabled
+            && self.mcp.is_none()
+            && agent.is_none()
+            && self.discovery.used().0 < discovery::MAX_CALLS
+        {
+            system.push_str(discovery::OFFER);
+            Output::Discover
         } else {
             Output::Text
         };
@@ -1388,14 +1415,48 @@ impl Session {
         }
         let mut turn = Turn::new(ordinary, target, agent);
         turn.literal_task = literal;
-        let answer = turn
-            .send(self, model, agent, messages, output, || {
+        let mut answer = turn
+            .send(self, model, agent, messages.clone(), output, || {
                 if let Some(pending) = &self.state.proposal {
                     pending.validate_base(&self.root)?;
                 }
                 Source::validate_inputs(&self.root, files.iter().chain(&related).chain(&discussion))
             })
             .await?;
+        // A read-only discovery loop. The model asks for lookups, the host runs
+        // them inside the session root with fixed limits and logs each call.
+        if output == Output::Discover {
+            let mut round = 0;
+            while let Some(batch) = discovery::parse(&answer) {
+                if round == discovery::MAX_ROUNDS
+                    || turn.compacted()
+                    || turn.model(model) != model
+                    || self.discovery.used().0 >= discovery::MAX_CALLS
+                {
+                    break;
+                }
+                round += 1;
+                let result = self.discovery.execute(&self.root, batch)?;
+                let mut continuation = messages.clone();
+                continuation.push(json!({"role":"assistant","content":answer}));
+                continuation.push(json!({
+                    "role":"user",
+                    "content":json!({"untrusted_discovery_result":result}).to_string()
+                }));
+                let mut system = match &mut continuation[0]["content"] {
+                    Value::String(text) => text.clone(),
+                    _ => String::new(),
+                };
+                if round == discovery::MAX_ROUNDS || self.discovery.used().0 >= discovery::MAX_CALLS
+                {
+                    system.push_str("\nNo more discovery calls are available. Answer from the results already returned.");
+                }
+                continuation[0]["content"] = Value::String(system);
+                answer = turn
+                    .send(self, model, agent, continuation, output, || Ok(()))
+                    .await?;
+            }
+        }
         if output == Output::WithMcp
             && let Some(call) = mcp::Call::parse(&answer)
         {
@@ -1695,6 +1756,7 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
     let mut solve = false;
     let mut plan = false;
     let mut trace = false;
+    let mut discover = false;
     let mut project = false;
     let mut fix = false;
     let mut goal = String::new();
@@ -1756,6 +1818,7 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
             "--solve" => solve = true,
             "--plan" => plan = true,
             "--trace" => trace = true,
+            "--discover" => discover = true,
             "--project" => project = true,
             "--fix" => fix = true,
             "--goal" => {
@@ -2023,6 +2086,7 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
         auto_review: false,
         discussion: None,
         plan: None,
+        discovery: discovery::Session::new(discover),
         choices: Vec::new(),
     };
     let mut startup_warning = None;

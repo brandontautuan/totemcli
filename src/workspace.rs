@@ -16,7 +16,7 @@ use std::{
 pub const MAX_FILE: usize = 128 * 1024;
 pub const MAX_EDITS: usize = 64;
 
-fn allowed(path: &str) -> bool {
+pub(crate) fn allowed(path: &str) -> bool {
     !path.is_empty()
         && !path.contains(['\\', ':'])
         && !path.chars().any(char::is_control)

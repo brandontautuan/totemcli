@@ -34,6 +34,7 @@ pub enum Output {
     Greeting,
     WithTools,
     WithMcp,
+    Discover,
 }
 
 impl Output {
@@ -46,6 +47,7 @@ impl Output {
         if !self.silent()
             && !(self == Self::WithTools && Call::parse(text).is_some())
             && !(self == Self::WithMcp && crate::mcp::Call::parse(text).is_some())
+            && !(self == Self::Discover && crate::discovery::parse(text).is_some())
         {
             reply::write(&clean(text), true)?;
         }
@@ -57,6 +59,7 @@ impl Output {
         let cap = match self {
             Self::WithTools => Call::LIMIT,
             Self::WithMcp => crate::mcp::Call::LIMIT,
+            Self::Discover => crate::discovery::LIMIT,
             _ => return false,
         };
         if text.len() > cap {
