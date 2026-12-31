@@ -187,4 +187,42 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn omitted_extensions_keep_dots_in_the_module_name() {
+        let resolve = |code: &str, files: &[&str]| {
+            let mut found = vec![];
+            imports(
+                code,
+                Path::new("src"),
+                |p| files.iter().any(|f| Path::new(f) == p),
+                |p| found.push(p.to_str().unwrap().to_owned()),
+            );
+            found
+        };
+        let esm = "import {find} from './user.service';";
+        let cjs = "const {find} = require('./user.service');";
+        // A shorter sibling must never stand in for the dotted module.
+        let siblings = ["src/user.js", "src/user.ts"];
+        assert!(resolve(esm, &siblings).is_empty());
+        assert!(resolve(cjs, &siblings).is_empty());
+        assert_eq!(
+            resolve(esm, &["src/user.ts", "src/user.service.ts"]),
+            ["src/user.service.ts"]
+        );
+        assert_eq!(
+            resolve(cjs, &["src/user.js", "src/user.service.js"]),
+            ["src/user.service.js"]
+        );
+        assert_eq!(
+            resolve(esm, &["src/user.service/index.tsx"]),
+            ["src/user.service/index.tsx"]
+        );
+        assert_eq!(
+            resolve(cjs, &["src/user.service/index.js"]),
+            ["src/user.service/index.js"]
+        );
+        let both = ["src/user.service.js", "src/user.service.ts"];
+        assert!(resolve(esm, &both).is_empty());
+    }
 }
