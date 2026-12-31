@@ -50,6 +50,7 @@ pub struct Settings {
     pub auto_backup: bool,
     pub ask_edits: bool,
     pub window: Window,
+    pub theme: String,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub native_models: std::collections::BTreeMap<String, String>,
 }

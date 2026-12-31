@@ -79,6 +79,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /agent [NAME]    Select Solo, automatic routing or a profile
   Talk to Claude   Switch this chat · ask Claude to … for one message
   /settings        Change model, agent, context, permissions and backup
+  /theme [NAME]    Colours · default, plain, light or high-contrast
   /permissions     Auto edits by default · /permissions ask to review · /default saves
   Shift+Tab        Toggle Auto edits and Ask first without clearing your draft
   /disconnect      Remove active API or /disconnect @NAME for a pooled model
@@ -743,6 +744,25 @@ impl Session {
                 );
             }
             "/status" => self.status(),
+            "/theme" => {
+                if arg.is_empty() {
+                    println!(
+                        "  Theme {} · /theme default|plain|light|high-contrast · /default saves",
+                        totemcli::theme().name
+                    );
+                } else {
+                    match totemcli::theme::set(arg) {
+                        Ok(chosen) => {
+                            self.state.settings.theme = chosen.name.to_owned();
+                            println!(
+                                "  Theme {} · /default to save for future sessions",
+                                chosen.name
+                            );
+                        }
+                        Err(e) => println!("  {e}"),
+                    }
+                }
+            }
             "/model" if arg.is_empty() => self.list_local_models(),
             "/models" if arg.is_empty() => self.list_models().await,
             "/model" => self.set_model(arg)?,
@@ -2141,6 +2161,7 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
                 session.state.settings.auto_backup = settings.auto_backup;
                 session.state.settings.ask_edits = settings.ask_edits;
                 session.state.settings.backup = settings.backup;
+                session.state.settings.theme = settings.theme;
             }
             Ok(_) => {}
             Err(e) => startup_warning = Some(format!("  Ignoring saved model · {e}")),
@@ -2206,7 +2227,10 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
         );
         return run_async(interruptible(session.command("/check"))).map(drop);
     }
+    // Theme: TOTEM_THEME wins; otherwise the saved setting, else default.
     if interactive {
+        let saved_theme = session.state.settings.theme.clone();
+        totemcli::theme::apply(&saved_theme);
         return run_async(Box::pin(terminal::run(session, startup_warning)));
     }
     let mut input = prompt.join(" ");

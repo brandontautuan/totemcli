@@ -81,15 +81,17 @@ impl Speaker {
                 room.min(28)
             },
         );
-        let accent = if number.is_some() {
-            "\x1b[2m"
-        } else {
-            "\x1b[38;5;78m"
-        };
-        let mut title = format!("{accent}{marker}\x1b[0m \x1b[1m{name}\x1b[0m");
+        let t = totemcli::theme();
+        let accent = if number.is_some() { t.dim } else { t.accent };
+        let mut title = format!("{accent}{marker}{} {}{name}{}", t.reset, t.bold, t.reset);
         let remaining = room.saturating_sub(name.width() + 2);
         if !detail.is_empty() && remaining >= 4 {
-            title.push_str(&format!("  \x1b[2m{}\x1b[0m", fit(&detail, remaining)));
+            title.push_str(&format!(
+                "  {}{}{}",
+                t.dim,
+                fit(&detail, remaining),
+                t.reset
+            ));
         }
         title
     }

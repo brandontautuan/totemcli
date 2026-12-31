@@ -1,14 +1,12 @@
 //! A transient wait line belongs to one foreground request. Only actual
 //! answers get a transcript heading. Piped output and saved text stay raw.
-use super::{
-    Speaker,
-    highlight::{self, GREEN},
-};
+use super::{Speaker, highlight};
 use std::{
     cell::{Cell, RefCell},
     io::{self, Write},
     time::{Duration, Instant},
 };
+use totemcli::theme::theme;
 use unicode_width::UnicodeWidthStr;
 
 tokio::task_local! {
@@ -25,8 +23,15 @@ struct Reply {
     body: RefCell<Body>,
 }
 
-const RESET: &str = "\x1b[0m";
-const RAIL: &str = "  \x1b[2m│\x1b[0m ";
+fn reset() -> &'static str {
+    theme().reset
+}
+fn green() -> &'static str {
+    theme().ok
+}
+fn rail() -> String {
+    format!("  {}│{} ", theme().dim, theme().reset)
+}
 
 #[derive(Default)]
 struct Body {
@@ -81,7 +86,7 @@ impl Body {
                             if marker == ch && n >= count && rest.trim().is_empty() {
                                 self.fence = None;
                                 self.diff = false;
-                                writeln!(out, "  \x1b[2m╰─{RESET}")?;
+                                writeln!(out, "  {}╰─{}", theme().dim, reset())?;
                                 continue;
                             }
                         } else if n >= 3 && line.len() < 96 {
@@ -91,8 +96,12 @@ impl Body {
                             self.fence = Some((ch, n));
                             writeln!(
                                 out,
-                                "  \x1b[2m╭─{RESET} {GREEN}{}{RESET}",
-                                totemcli::fit(lang, width.saturating_sub(1))
+                                "  {}╭─{} {}{}{}",
+                                theme().dim,
+                                reset(),
+                                green(),
+                                totemcli::fit(lang, width.saturating_sub(1)),
+                                reset()
                             )?;
                             continue;
                         }
@@ -111,10 +120,10 @@ impl Body {
                 continue;
             } else if self.fence.is_some() {
                 if self.column == 0 {
-                    out.write_all(RAIL.as_bytes())?;
+                    out.write_all(rail().as_bytes())?;
                 }
                 if !line.is_empty() {
-                    self.span(line, GREEN, width, out)?;
+                    self.span(line, green(), width, out)?;
                 }
             } else {
                 self.prose(line, width, complete, out)?;
@@ -147,7 +156,7 @@ impl Body {
         if paint.is_empty() {
             out.write_all(text.as_bytes())?;
         } else {
-            write!(out, "{paint}{text}{RESET}")?;
+            write!(out, "{paint}{text}{}", reset())?;
         }
         for (i, run) in text.split('\t').enumerate() {
             if i > 0 {
@@ -166,7 +175,7 @@ impl Body {
             let marker = if line.starts_with('`') { "`" } else { "**" };
             if let Some((word, rest)) = line.strip_prefix(marker).and_then(|s| s.split_once(marker))
             {
-                return Some((word, if marker == "`" { GREEN } else { "\x1b[1m" }, rest));
+                return Some((word, if marker == "`" { green() } else { "\x1b[1m" }, rest));
             }
             if !complete && line.len() < 256 && (line.starts_with(marker) || line == "*") {
                 return None;
@@ -218,11 +227,11 @@ impl Body {
                 }
             }
             if self.column == 0 {
-                out.write_all(if self.literal {
-                    b"    "
+                if self.literal {
+                    out.write_all(b"    ")?;
                 } else {
-                    RAIL.as_bytes()
-                })?;
+                    out.write_all(rail().as_bytes())?;
+                }
             }
             self.span(word, paint, columns, out)?;
             self.in_word = !space;
@@ -405,6 +414,10 @@ pub async fn run<T>(
 mod tests {
     use super::*;
 
+    // The shipped palette used by the assertions below.
+    const RESET: &str = "\x1b[0m";
+    const GREEN: &str = "\x1b[38;5;114m";
+
     #[test]
     fn wrap_prose_across_deltas_without_reformatting_code() {
         let mut body = Body::default();
@@ -442,7 +455,7 @@ mod tests {
                 ),
             ] {
                 let input = format!("{start} {raw} fee paths.");
-                let expected = format!("{RAIL}{start} \n{RAIL}{styled} fee paths.\n");
+                let expected = format!("{}{start} \n{}{styled} fee paths.\n", rail(), rail());
                 for split in input.char_indices().map(|(i, _)| i).chain([input.len()]) {
                     let mut body = Body::default();
                     let mut out = Vec::new();
@@ -499,7 +512,7 @@ mod tests {
                 .render(patch, width, true, &mut full)
                 .unwrap();
             let text = std::str::from_utf8(&full).unwrap();
-            assert!(text.ends_with(&format!("{RAIL}end\n")));
+            assert!(text.ends_with(&format!("{}end\n", rail())));
             for line in text.lines().filter(|s| s.contains("\x1b[48;")) {
                 assert!(line.ends_with(RESET));
                 assert!(!line.contains("+++ ") && !line.contains("--- "));

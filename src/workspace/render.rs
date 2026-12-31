@@ -2,14 +2,12 @@
 use super::{Change, Proposal};
 use crate::{
     provider::clean,
-    terminal::highlight::{self, GREEN, RED, Row},
+    terminal::highlight::{self, Row},
 };
 use similar::{ChangeTag, TextDiff};
 use std::time::Duration;
 use totemcli::styled;
-
-const DIM: &str = "\x1b[2m";
-const RESET: &str = "\x1b[0m";
+use totemcli::theme::theme;
 
 pub(crate) fn show_job_diff(preview: &str) {
     let color = styled();
@@ -30,13 +28,14 @@ impl crate::verify::Check {
         if !interactive || self.guard_failed || self.output.trim().is_empty() {
             return;
         }
+        let t = theme();
         let color = styled();
         let (result, paint) = if self.passed {
-            ("PASS", GREEN)
+            ("PASS", t.ok)
         } else {
-            ("FAIL", RED)
+            ("FAIL", t.err)
         };
-        let (paint, reset) = if color { (paint, RESET) } else { ("", "") };
+        let (paint, reset) = if color { (paint, t.reset) } else { ("", "") };
         println!("  {paint}{result}  {}{reset}", clean(path));
         let output = clean(&self.output);
         let lines = output.trim().lines();
@@ -73,14 +72,16 @@ impl Change {
             }
         }
         let filename = clean(&self.source.path);
-        let color = if added == 0 { RED } else { GREEN };
+        let t = theme();
+        let (ok, err, reset) = (t.ok, t.err, t.reset);
+        let color = if added == 0 { err } else { ok };
         let status = match view {
             View::Applied => "Applied",
             _ if self.source.create => "New",
             _ => "Edit",
         };
         println!(
-            "  {status}  {color}{filename}{RESET}  {GREEN}+{added}{RESET}  {RED}-{removed}{RESET}"
+            "  {status}  {color}{filename}{reset}  {ok}+{added}{reset}  {err}-{removed}{reset}"
         );
         if matches!(view, View::Applied) {
             return false;
@@ -147,7 +148,7 @@ impl Change {
         let middle = rows.len().div_ceil(2);
         for (i, row) in rows.iter().enumerate() {
             if skipped > 0 && i == middle {
-                println!("     {DIM}… {skipped} more changed lines{RESET}");
+                println!("     {}… {skipped} more changed lines{}", t.dim, t.reset);
             }
             println!("{row}");
         }
@@ -181,7 +182,11 @@ impl Proposal {
             folded |= file.review(View::Preview(budget));
         }
         if folded {
-            println!("  {DIM}Preview · say “show the diff” for all lines{RESET}");
+            let t = theme();
+            println!(
+                "  {}Preview · say “show the diff” for all lines{}",
+                t.dim, t.reset
+            );
         }
         println!();
     }

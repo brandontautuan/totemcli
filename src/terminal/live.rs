@@ -12,7 +12,7 @@ use std::{
     io::{self, Write},
     task::Poll,
 };
-use totemcli::{BAR, DOCK_HINT, DOCK_PROMPT, dimensions, footer};
+use totemcli::{bar, dimensions, dock_hint, dock_prompt, footer};
 use unicode_width::UnicodeWidthChar;
 
 #[derive(Default)]
@@ -113,7 +113,7 @@ impl Draft {
 
     fn draw(&self, cols: usize, rows: usize, model: &str) -> (String, Position) {
         let (label, hint, pos) = if self.line.is_empty() {
-            (format!("{DOCK_HINT}Draft a follow-up…"), "", 0)
+            (format!("{}Draft a follow-up…", dock_hint()), "", 0)
         } else {
             let line = self.line.replace(['\n', '\t'], " ");
             let mut start = self.cursor;
@@ -138,7 +138,9 @@ impl Draft {
         let status = footer(cols, model, hint);
         let caret = pos + 5;
         let page = format!(
-            "\x1b[{top};1H{DOCK_PROMPT}{label}\x1b[0m\n{BAR}\x1b[0m\n{status}\x1b[{};{caret}H",
+            "\x1b[{top};1H{}{label}\x1b[0m\n{}\x1b[0m\n{status}\x1b[{};{caret}H",
+            dock_prompt(),
+            bar(),
             rows - 2
         );
         (page, Position { top, caret })
