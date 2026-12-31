@@ -281,7 +281,7 @@ impl Member {
         // been assembled. A rejected request consumes no call reservation.
         let tokens = crate::routing::message_estimate(messages);
         if self.left() == Some(0) || usage.tokens.is_some_and(|n| n < tokens) {
-            return Err(Limit::Usage.into());
+            return Err(Limit::Usage(None).into());
         }
         if self.spec.context.is_some_and(|n| n < tokens) {
             return Err(Limit::Context.into());
@@ -304,7 +304,7 @@ impl Member {
                 .as_ref()
                 .err()
                 .and_then(|e| e.downcast_ref::<Limit>()),
-            Some(Limit::Usage)
+            Some(Limit::Usage(None))
         ) {
             usage.remaining = Some(0);
             usage.measured = Some(Instant::now());

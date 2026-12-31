@@ -37,6 +37,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   --capabilities   List protocols, features and detected workers as JSON, offline
   --agent NAME     Set the default profile for this run · solo, auto or a name
   --backup MODE    auto, off or a specific backup model (scripts default to off)
+  --no-auto-resume Do not wait for a usage limit reset and retry the same worker
   --context MODE   Keep lean, balanced or deep chat history
   --computer MODE  macOS desktop · doctor, apps, state APP or mcp --app APP
   --mcp            Serve selected files, checks and patch previews over MCP stdio
@@ -88,6 +89,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /computer        Ask for an app task in plain language or inspect one app
   /default [NAME]  Save the active setup or select and save an agent · clear resets
   /backup [MODE]   Check backup · auto, off, MODEL or @profile · /default saves
+  /auto-resume [on|off]  Wait for a usage limit reset and retry · default on
   /context [MODE]  Show worker context or choose lean, balanced or deep
   /compact         Keep the goal, recent instruction and one short exchange
   /switch MODEL    Carry compact context to a different worker
@@ -657,6 +659,23 @@ impl Session {
                 } else {
                     println!("  Stop on abstention.");
                 }
+            }
+            "/auto-resume" => {
+                match arg {
+                    "on" => self.state.settings.auto_resume = true,
+                    "off" => self.state.settings.auto_resume = false,
+                    "" => self.state.settings.auto_resume = !self.state.settings.auto_resume,
+                    "status" => {}
+                    _ => bail!("Use /auto-resume on, off or status."),
+                }
+                println!(
+                    "  Auto-resume after a usage limit is {}. /default saves this choice.",
+                    if self.state.settings.auto_resume {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                );
             }
             "/memory" if !arg.is_empty() => self.memory_command(arg)?,
             "/goal" if arg == "clear" => {
@@ -1699,6 +1718,7 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
     let mut fix = false;
     let mut goal = String::new();
     let mut fallback = false;
+    let mut auto_resume = true;
     let mut check = false;
     let mut route = false;
     let mut named = None;
@@ -1766,6 +1786,7 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
                 );
             }
             "--fallback-solo" => fallback = true,
+            "--no-auto-resume" => auto_resume = false,
             "--check" => check = true,
             "--route" => route = true,
             "--aws" => aws = true,
@@ -2116,6 +2137,8 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
         // its exact policy, and scripted jobs require an explicit --backup.
         session.state.settings.auto_backup = !resuming;
     }
+    // Default on interactively; scripts never wait for a limit to reset.
+    session.state.settings.auto_resume = continuity::initial_auto_resume(interactive, !auto_resume);
     if interactive
         && !resuming
         && !explicit_model
@@ -2141,10 +2164,15 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
                 session.state.settings.auto_backup = settings.auto_backup;
                 session.state.settings.ask_edits = settings.ask_edits;
                 session.state.settings.backup = settings.backup;
+                session.state.settings.auto_resume = settings.auto_resume;
             }
             Ok(_) => {}
             Err(e) => startup_warning = Some(format!("  Ignoring saved model · {e}")),
         }
+    }
+    // An explicit --no-auto-resume wins over a saved default.
+    if !auto_resume {
+        session.state.settings.auto_resume = false;
     }
     if interactive
         && !resuming

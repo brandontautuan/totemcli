@@ -278,7 +278,7 @@ impl Provider {
         }
         if response.status().as_u16() == 429 {
             if key == "TOTEMCLI_API_KEY" {
-                return Err(Limit::Usage.into());
+                return Err(Limit::Usage(None).into());
             }
             bail!("The {service} is rate limited. Wait before retrying.");
         }
@@ -644,7 +644,16 @@ fn reported_limit(error: &Value) -> Option<Limit> {
     }
     match code.as_u64().or_else(|| code.as_str()?.parse().ok()) {
         Some(401 | 403) => return None,
-        Some(429) => return Some(Limit::Usage),
+        Some(429) => {
+            return Some(Limit::Usage(
+                error["message"]
+                    .as_str()
+                    .and_then(Limit::reset_from)
+                    .or_else(|| {
+                        crate::continuity::reset_in_json(error, std::time::SystemTime::now())
+                    }),
+            ));
+        }
         _ => {}
     }
     ["code", "type", "message"]

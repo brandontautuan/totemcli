@@ -473,6 +473,11 @@ impl Session {
                 } else {
                     menu.add("Use automatic backup", "/backup auto");
                 }
+                if self.state.settings.auto_resume {
+                    menu.add("Turn auto-resume off", "/auto-resume off");
+                } else {
+                    menu.add("Resume after a usage limit", "/auto-resume on");
+                }
                 menu.add("Save as default", "/default");
                 menu.add("Connect an API", "/connect");
                 menu.add("MCP tools", "/mcp");
@@ -1419,6 +1424,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
                 | "/default"
                 | "/agent"
                 | "/backup"
+                | "/auto-resume"
                 | "/context"
                 | "/compact"
                 | "/project"

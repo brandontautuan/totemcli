@@ -60,7 +60,7 @@ impl Session {
                     error.downcast_ref::<Limit>(),
                     error.downcast_ref::<ReviewError>(),
                 ) {
-                    (Some(Limit::Usage), _) => "usage limit",
+                    (Some(Limit::Usage(_)), _) => "usage limit",
                     (Some(Limit::Context), _) => "context limit",
                     (_, Some(InvalidVerdict)) => "invalid verdict",
                     (_, Some(Unavailable)) => {

@@ -183,7 +183,8 @@ fn failed_limit(adapter: Adapter, stdout: &str, stderr: &[u8], stream_json: bool
             Some(401 | 403) => return None,
             // Claude also uses 429 for temporary server capacity limits.
             Some(429) => {
-                return (!message.contains("not your usage limit")).then_some(Limit::Usage);
+                return (!message.contains("not your usage limit"))
+                    .then(|| Limit::Usage(Limit::reset_from(message)));
             }
             _ => message,
         }
@@ -199,7 +200,7 @@ fn failed_limit(adapter: Adapter, stdout: &str, stderr: &[u8], stream_json: bool
             _ => tail.split_whitespace().next()?,
         };
         match code {
-            "429" => return Some(Limit::Usage),
+            "429" => return Some(Limit::Usage(Limit::reset_from(line))),
             "401" | "403" => return None,
             _ => {}
         }
@@ -218,7 +219,7 @@ fn failed_limit(adapter: Adapter, stdout: &str, stderr: &[u8], stream_json: bool
                 | "Sonnet limit"
         )
     {
-        return Some(Limit::Usage);
+        return Some(Limit::Usage(Limit::reset_from(line)));
     }
     Limit::classify(line)
 }
@@ -231,7 +232,7 @@ fn claude_stream_limit_requires_a_fresh_failure() {
 {"type":"assistant","error":"rate_limit"}"#;
     let stream = format!("{prefix}\n{error}\n");
     let classify = |text: &str| failed_limit(Adapter::Claude, text, b"", true);
-    assert_eq!(classify(&stream), Some(Limit::Usage));
+    assert_eq!(classify(&stream), Some(Limit::Usage(None)));
     let partial = r#"{"type":"assistant","message":{"content":"draft"}}"#;
     assert_eq!(classify(&format!("{partial}\n{stream}")), None);
     assert_eq!(classify(&format!("{error}\n{stream}")), None);

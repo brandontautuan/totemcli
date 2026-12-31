@@ -6,7 +6,10 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::fmt;
+use std::{
+    fmt,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -42,7 +45,7 @@ impl Window {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub agent: String,
@@ -50,8 +53,24 @@ pub struct Settings {
     pub auto_backup: bool,
     pub ask_edits: bool,
     pub window: Window,
+    /// Wait for a usage limit's reset and retry the same worker. On by default.
+    pub auto_resume: bool,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub native_models: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            agent: String::new(),
+            backup: String::new(),
+            auto_backup: false,
+            ask_edits: false,
+            window: Window::default(),
+            auto_resume: true,
+            native_models: std::collections::BTreeMap::new(),
+        }
+    }
 }
 
 impl Settings {
@@ -265,16 +284,25 @@ fn compact_keeps_the_newest_question_and_both_ends_of_a_long_answer() {
     assert!(state.history_bytes() <= Window::Lean.budget().1);
 }
 
+/// Longest wait before retrying a usage limit; longer resets fall back to normal handling.
+pub const MAX_AUTO_RESUME_WAIT: Duration = Duration::from_secs(6 * 60 * 60);
+/// Reset times are rounded to the minute, so wait a little longer.
+const RESUME_BUFFER: Duration = Duration::from_secs(60);
+const MIN_RESUME_WAIT: Duration = Duration::from_secs(60);
+/// Short throttles are already retried by the provider; only wait longer ones.
+const MIN_THROTTLE_WAIT: Duration = Duration::from_secs(2 * 60);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Limit {
-    Usage,
+    /// Usage limit, with the reset time when the error stated one.
+    Usage(Option<SystemTime>),
     Context,
 }
 
 impl fmt::Display for Limit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Usage => "Worker is rate limited or out of quota. No switch made. Use /backup to check availability.",
+            Self::Usage(_) => "Worker is rate limited or out of quota. No switch made. Use /backup to check availability.",
             Self::Context => "Context limit reached. Try /compact or attach fewer files.",
         })
     }
@@ -316,10 +344,381 @@ impl Limit {
         .iter()
         .any(|v| text.contains(v))
         {
-            Some(Self::Usage)
+            Some(Self::Usage(Self::reset_from(message)))
         } else {
             None
         }
+    }
+
+    /// When the error says the limit resets, or None when waiting would not lift it.
+    /// Ported from the Pi auto-resume extension (usage-limit.ts).
+    pub fn reset_from(message: &str) -> Option<SystemTime> {
+        let flat = message.to_ascii_lowercase().replace('_', " ");
+        if never_resets(&flat) {
+            return None;
+        }
+        let now = SystemTime::now();
+        let reset = parse_reset(message, now)?;
+        // A free tier may never come back without a stated time (already None),
+        // and a short throttle is retried by the provider itself.
+        if !plan_limit(&flat) && throttle(&flat) && reset < now + MIN_THROTTLE_WAIT {
+            return None;
+        }
+        Some(reset)
+    }
+
+    /// How long to wait before retrying in place, when auto-resume allows it.
+    pub fn resume_wait(&self, auto_resume: bool, now: SystemTime) -> Option<Duration> {
+        if !auto_resume {
+            return None;
+        }
+        let Self::Usage(Some(reset)) = self else {
+            return None;
+        };
+        let wait = (*reset + RESUME_BUFFER)
+            .duration_since(now)
+            .unwrap_or(Duration::ZERO)
+            .max(MIN_RESUME_WAIT);
+        Some(wait.min(MAX_AUTO_RESUME_WAIT))
+    }
+}
+
+/// Default on in a terminal. `--no-auto-resume` and scripted runs never wait.
+pub fn initial_auto_resume(interactive: bool, flag_off: bool) -> bool {
+    interactive && !flag_off
+}
+
+/// Wait before retrying a usage limit, respecting Settings, the CLI opt-out and interactivity.
+pub fn auto_resume_wait(
+    limit: &Limit,
+    settings: &Settings,
+    interactive: bool,
+    now: SystemTime,
+) -> Option<Duration> {
+    limit.resume_wait(settings.auto_resume && interactive, now)
+}
+
+/// `HH:MM UTC` for an announcement line.
+pub fn clock(at: SystemTime) -> String {
+    let secs = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    format!("{:02}:{:02} UTC", (secs / 3600) % 24, (secs / 60) % 60)
+}
+
+// Does `to` appear within `gap` characters after `from`?
+fn near(flat: &str, from: &str, to: &str, gap: usize) -> bool {
+    flat.match_indices(from).any(|(i, _)| {
+        let rest = &flat[i + from.len()..];
+        rest.char_indices()
+            .take_while(|(n, _)| *n <= gap)
+            .any(|(n, _)| rest[n..].starts_with(to))
+    })
+}
+
+// Limits that waiting does not lift: money, or a cap only an admin can raise.
+fn never_resets(flat: &str) -> bool {
+    let has = |phrase: &str| flat.contains(phrase);
+    has("insufficient credit")
+        || has("insufficientcredit")
+        || has("insufficient quota")
+        || has("insufficient balance")
+        || has("insufficientfunds")
+        || has("out of budget")
+        || has("out of credits")
+        || has("workplace individual")
+        || has("usage not included")
+        || near(flat, "workspace", "usage limit", 20)
+}
+
+// Plan limits. These are worth waiting for even when the error gives no time.
+fn plan_limit(flat: &str) -> bool {
+    flat.contains("gousagelimiterror")
+        || near(flat, "usage limit", "reached", 40)
+        || near(flat, "usage limit", "exceeded", 40)
+        || near(flat, "usage limit", "hit", 40)
+        || near(flat, "reached", "usage limit", 60)
+        || near(flat, "exceeded", "usage limit", 60)
+        || near(flat, "hit", "usage limit", 60)
+        || flat.contains("\"code\":1308")
+        || flat.contains("\"code\":\"1308\"")
+}
+
+// Also used for short throttles, so these need a long enough wait to schedule.
+fn throttle(flat: &str) -> bool {
+    if flat.contains("rate limit") || flat.contains("ratelimit") || flat.contains("quota") {
+        return true;
+    }
+    if flat.contains("too many requests") || flat.contains("retry delay") {
+        return true;
+    }
+    if flat
+        .match_indices("429")
+        .any(|(i, _)| bounded(&flat[..i], false) && bounded(&flat[i + 3..], true))
+    {
+        return true;
+    }
+    [
+        "session limit",
+        "weekly limit",
+        "daily limit",
+        "monthly limit",
+        "hourly limit",
+    ]
+    .iter()
+    .any(|v| flat.contains(v))
+}
+
+fn bounded(side: &str, at_start: bool) -> bool {
+    let ch = if at_start {
+        side.chars().next()
+    } else {
+        side.chars().next_back()
+    };
+    ch.is_none_or(|c| !c.is_ascii_alphanumeric())
+}
+
+/// Reset time stated in error text. Ported from Pi usage-limit.ts: epoch,
+/// ISO-8601 with zone, then a relative "in N unit" duration.
+pub fn parse_reset(message: &str, now: SystemTime) -> Option<SystemTime> {
+    let lower = message.to_ascii_lowercase();
+    if let Some(at) = epoch_reset(&lower) {
+        return Some(at);
+    }
+    if let Some(at) = iso_reset(&lower) {
+        return Some(at);
+    }
+    relative_reset(&lower, now)
+}
+
+/// Reset time carried as a numeric field in provider JSON (Codex events).
+pub fn reset_in_json(value: &Value, at: SystemTime) -> Option<SystemTime> {
+    fn walk(value: &Value, at: SystemTime, depth: u8) -> Option<SystemTime> {
+        if depth > 4 {
+            return None;
+        }
+        let object = value.as_object()?;
+        if let Some(secs) = object
+            .get("resets_at")
+            .and_then(Value::as_f64)
+            .filter(|n| *n > 0.0)
+        {
+            return Some(UNIX_EPOCH + Duration::from_secs_f64(secs));
+        }
+        if let Some(secs) = object.get("resets_in_seconds").and_then(Value::as_f64) {
+            return Some(at + Duration::from_secs_f64(secs.max(0.0)));
+        }
+        object.values().find_map(|v| walk(v, at, depth + 1))
+    }
+    walk(value, at, 0)
+}
+
+fn suffixes<'a>(text: &'a str, keys: &[&str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for key in keys {
+        let mut start = 0;
+        while let Some(pos) = text[start..].find(key) {
+            let after = start + pos + key.len();
+            out.push(&text[after..]);
+            start = after;
+        }
+    }
+    out
+}
+
+fn after_key(tail: &str) -> &str {
+    let separator = |c: char| c.is_whitespace() || matches!(c, '_' | ':' | '=' | '"');
+    let mut rest = tail.trim_start_matches(separator);
+    if let Some(next) = rest.strip_prefix("at")
+        && next.starts_with(separator)
+    {
+        rest = next.trim_start_matches(separator);
+    }
+    rest
+}
+
+fn epoch_reset(lower: &str) -> Option<SystemTime> {
+    for tail in suffixes(lower, &["resets", "reset", "limit reached|"]) {
+        let rest = after_key(tail);
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        let seconds = match digits.len() {
+            13 => digits.parse::<u64>().ok().map(|ms| ms as f64 / 1000.0),
+            10 => digits.parse::<u64>().ok().map(|s| s as f64),
+            _ => None,
+        };
+        if let Some(seconds) = seconds {
+            return Some(UNIX_EPOCH + Duration::from_secs_f64(seconds));
+        }
+    }
+    None
+}
+fn iso_reset(lower: &str) -> Option<SystemTime> {
+    for tail in suffixes(lower, &["resets", "reset"]) {
+        let rest = after_key(tail);
+        if let Some(at) = parse_iso(rest) {
+            return Some(at);
+        }
+    }
+    None
+}
+
+fn parse_iso(rest: &str) -> Option<SystemTime> {
+    let b = rest.as_bytes();
+    let digit = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
+    let num = |from: usize, to: usize| rest.get(from..to)?.parse::<i64>().ok();
+    if b.len() < 20
+        || !(digit(0) && digit(1) && digit(2) && digit(3) && b[4] == b'-')
+        || !(digit(5) && digit(6) && b[7] == b'-' && digit(8) && digit(9))
+        || !matches!(b[10], b't' | b' ')
+        || !(digit(11) && digit(12) && b[13] == b':' && digit(14) && digit(15))
+    {
+        return None;
+    }
+    let (year, month, day) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (hour, minute) = (num(11, 13)?, num(14, 16)?);
+    let mut at = 16;
+    let mut second = 0;
+    if b.get(at) == Some(&b':') && digit(at + 1) && digit(at + 2) {
+        second = num(at + 1, at + 3)?;
+        at += 3;
+        if b.get(at) == Some(&b'.') {
+            at += 1;
+            while digit(at) {
+                at += 1;
+            }
+        }
+    }
+    // Only with a zone: a bare local time could be in the provider's zone.
+    let zone = rest.get(at..)?;
+    let offset = if zone == "z" {
+        0
+    } else {
+        let sign = match zone.as_bytes().first()? {
+            b'+' => 1,
+            b'-' => -1,
+            _ => return None,
+        };
+        let body = &zone[1..];
+        let digits: Vec<u8> = body
+            .bytes()
+            .filter(u8::is_ascii_digit)
+            .map(|b| b - b'0')
+            .collect();
+        if digits.len() != 4 || body.chars().any(|c| !c.is_ascii_digit() && c != ':') {
+            return None;
+        }
+        sign * (i64::from(digits[0]) * 600
+            + i64::from(digits[1]) * 60
+            + i64::from(digits[2]) * 10
+            + i64::from(digits[3]))
+    };
+    let ms = civil_to_epoch_ms(year, month, day, hour, minute, second, offset)?;
+    (ms >= 0).then(|| UNIX_EPOCH + Duration::from_millis(ms as u64))
+}
+
+fn civil_to_epoch_ms(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    offset_min: i64,
+) -> Option<i64> {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=59).contains(&second)
+    {
+        return None;
+    }
+    let year = year - if month <= 2 { 1 } else { 0 };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days * 86_400 + hour * 3_600 + minute * 60 + second - offset_min * 60;
+    Some(secs * 1000)
+}
+
+fn relative_reset(lower: &str, now: SystemTime) -> Option<SystemTime> {
+    for tail in suffixes(lower, &["again", "retry", "resets", "reset", "requested"]) {
+        if let Some(ms) = leading_duration(tail) {
+            return Some(now + Duration::from_millis(ms));
+        }
+    }
+    None
+}
+
+fn leading_duration(rest: &str) -> Option<u64> {
+    let separator = |c: char| c.is_whitespace() || matches!(c, '-' | ':' | '=' | '~' | '"' | '_');
+    let mut rest = rest.trim_start_matches(separator);
+    for word in ["after", "in"] {
+        if let Some(next) = rest.strip_prefix(word)
+            && next.starts_with(|c: char| !c.is_ascii_alphabetic())
+        {
+            rest = next.trim_start_matches(separator);
+        }
+    }
+    duration_ms(rest)
+}
+
+fn duration_ms(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut total = 0f64;
+    let mut found = false;
+    loop {
+        if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            break;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            i += 1;
+        }
+        let value: f64 = match text[start..i].parse() {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let unit_start = j;
+        while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        let unit = text[unit_start..j].to_ascii_lowercase();
+        let Some(ms) = unit_ms(&unit) else {
+            break;
+        };
+        total += value * ms as f64;
+        found = true;
+        i = j;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_whitespace() || bytes[i] == b',' || bytes[i] == b'+')
+        {
+            i += 1;
+        }
+        if bytes[i..].starts_with(b"and")
+            && bytes.get(i + 3).is_none_or(|c| !c.is_ascii_alphabetic())
+        {
+            i += 3;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        }
+    }
+    found.then_some(total.round() as u64)
+}
+
+fn unit_ms(unit: &str) -> Option<u64> {
+    match unit {
+        "d" | "day" | "days" => Some(86_400_000),
+        "h" | "hr" | "hrs" | "hour" | "hours" => Some(3_600_000),
+        "m" | "min" | "mins" | "minute" | "minutes" => Some(60_000),
+        "s" | "sec" | "secs" | "second" | "seconds" => Some(1_000),
+        _ => None,
     }
 }
 
@@ -460,6 +859,37 @@ impl Turn {
         if !self.enabled || self.next.is_some() || !session.images.is_empty() {
             return Err(error);
         }
+        // A usage limit with a stated reset waits in place instead of handing
+        // off. Ctrl+C and `/auto-resume off` cancel the wait.
+        if let Some(wait) = auto_resume_wait(
+            &limit,
+            &session.state.settings,
+            session.interactive,
+            SystemTime::now(),
+        ) {
+            let resume_at = SystemTime::now() + wait;
+            let minutes = wait.as_secs().div_ceil(60);
+            eprintln!(
+                "  Usage limit · resuming this worker in {minutes}m at {} · Ctrl+C cancels · /auto-resume off to stop",
+                clock(resume_at)
+            );
+            tokio::select! {
+                biased;
+                _ = tokio::signal::ctrl_c() => {
+                    return Err(anyhow::anyhow!("Auto-resume cancelled."));
+                }
+                _ = tokio::time::sleep(wait) => {}
+            }
+            return Self::request(
+                session,
+                self.model(primary),
+                agent.filter(|_| self.model(primary) == primary),
+                &mut messages,
+                output,
+                &session.images,
+            )
+            .await;
+        }
         let content = messages
             .last()
             .and_then(|v| v["content"].as_str())
@@ -487,7 +917,7 @@ impl Turn {
         };
         let destination = if let Some(backup) = backup
             && backup != primary
-            && (limit == Limit::Usage || pooled || !session.state.settings.auto_backup)
+            && (matches!(limit, Limit::Usage(_)) || pooled || !session.state.settings.auto_backup)
         {
             backup
         } else if limit == Limit::Context && messages.len() > 2 {
@@ -511,7 +941,7 @@ impl Turn {
             json!({"role":"user","content":data.to_string()}),
         ];
         let reason = match limit {
-            Limit::Usage => "usage limit",
+            Limit::Usage(_) => "usage limit",
             Limit::Context => "context limit",
         };
         crate::terminal::before_reply();
@@ -759,5 +1189,151 @@ impl Session {
                 clean(backup)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn epoch(secs: i64) -> SystemTime {
+        if secs >= 0 {
+            UNIX_EPOCH + Duration::from_secs(secs as u64)
+        } else {
+            UNIX_EPOCH - Duration::from_secs((-secs) as u64)
+        }
+    }
+
+    fn secs(at: SystemTime) -> i64 {
+        match at.duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_secs() as i64,
+            Err(e) => -(e.duration().as_secs() as i64),
+        }
+    }
+
+    #[test]
+    fn parses_plan_limit_reset_relative_iso_and_epoch() {
+        let now = epoch(1_700_000_000);
+        // Claude plan limit: "resets 12:06pm (America/New_York)" is a local
+        // time with no zone offset, so no reset time can be derived from it.
+        assert_eq!(
+            parse_reset(
+                "You've hit your session limit · resets 12:06pm (America/New_York)",
+                now
+            ),
+            None
+        );
+        // A plan limit with a stated relative reset.
+        let at = parse_reset(
+            "You have hit your ChatGPT usage limit. Try again in ~57 min.",
+            now,
+        )
+        .unwrap();
+        assert_eq!(secs(at), secs(now) + 57 * 60);
+        // "retry after" and compound durations.
+        let before = SystemTime::now();
+        let at = Limit::reset_from("API Error: Too many requests · retry-after: 1h 30m").unwrap();
+        let gap = at.duration_since(before).unwrap().as_secs();
+        assert!((5400..=5401).contains(&gap), "got {gap}");
+        // Epoch seconds and milliseconds.
+        assert_eq!(
+            parse_reset("{\"error\":{\"resets_at\":1700003600}}", now),
+            Some(epoch(1_700_003_600))
+        );
+        assert_eq!(
+            parse_reset("resets_at: 1700003600000", now),
+            Some(epoch(1_700_003_600))
+        );
+        assert!(parse_reset("resets_at: 1700003600000, try again in 5 min", now).is_some());
+        // ISO-8601 with a zone.
+        assert_eq!(
+            parse_reset("resets_at: 2023-11-14T22:13:20Z", now),
+            Some(epoch(1_700_000_000))
+        );
+        // JSON numeric reset times (Codex events).
+        let json = json!({"error": {"details": {"resets_in_seconds": 900}}});
+        assert_eq!(
+            reset_in_json(&json, now),
+            Some(now + Duration::from_secs(900))
+        );
+        let json = json!({"resets_at": 1700003600});
+        assert_eq!(reset_in_json(&json, now), Some(epoch(1_700_003_600)));
+    }
+
+    #[test]
+    fn throttle_messages_need_a_long_enough_wait() {
+        // A long throttle with a stated reset is scheduled.
+        assert!(Limit::reset_from("429 Too many requests · try again in 5 minutes").is_some());
+        // A short throttle is left to the provider's own retry.
+        assert_eq!(
+            Limit::reset_from("429 Too many requests · try again in 30 seconds"),
+            None
+        );
+        // Money limits never reset by waiting.
+        assert_eq!(
+            Limit::reset_from("insufficient_quota · retry in 10 minutes"),
+            None
+        );
+    }
+
+    #[test]
+    fn unparseable_errors_keep_the_normal_backup_behaviour() {
+        let now = SystemTime::now();
+        assert_eq!(Limit::reset_from("rate_limit_exceeded"), None);
+        assert_eq!(
+            Limit::reset_from("You've hit your limit · resets later"),
+            None
+        );
+        assert_eq!(
+            parse_reset("You've hit your limit · resets later", now),
+            None
+        );
+        // No reset time means no schedule.
+        assert_eq!(Limit::Usage(None).resume_wait(true, now), None);
+    }
+
+    #[test]
+    fn opt_out_flag_disables_scheduling_and_waits_are_capped() {
+        let now = epoch(1_700_000_000);
+        let soon = now + Duration::from_secs(10 * 60);
+        let limit = Limit::Usage(Some(soon));
+        let on = Settings::default();
+        assert!(on.auto_resume, "auto-resume is on by default");
+        let wait = auto_resume_wait(&limit, &on, true, now).unwrap();
+        // Reset time plus one minute of rounding buffer.
+        assert_eq!(wait, Duration::from_secs(11 * 60));
+        let off = Settings {
+            auto_resume: false,
+            ..Settings::default()
+        };
+        assert_eq!(auto_resume_wait(&limit, &off, true, now), None);
+        assert_eq!(limit.resume_wait(false, now), None);
+        // Scripted runs never wait.
+        assert_eq!(auto_resume_wait(&limit, &on, false, now), None);
+        // A far future reset is capped at six hours.
+        let far = Limit::Usage(Some(now + Duration::from_secs(48 * 3600)));
+        assert_eq!(
+            auto_resume_wait(&far, &on, true, now),
+            Some(MAX_AUTO_RESUME_WAIT)
+        );
+        // `--no-auto-resume` (flag_off) disables the interactive default.
+        assert!(initial_auto_resume(true, false));
+        assert!(!initial_auto_resume(true, true));
+        let settings = Settings {
+            auto_resume: initial_auto_resume(true, true),
+            ..Settings::default()
+        };
+        assert_eq!(auto_resume_wait(&limit, &settings, true, now), None);
+    }
+
+    #[test]
+    fn settings_default_on_and_parse_saved_opt_out() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(settings.auto_resume);
+        settings.auto_resume = false;
+        let saved = serde_json::to_string(&settings).unwrap();
+        assert!(saved.contains("\"auto_resume\":false"));
+        let loaded: Settings = serde_json::from_str(&saved).unwrap();
+        assert!(!loaded.auto_resume);
     }
 }
