@@ -745,12 +745,18 @@ mod tests {
     #[test]
     fn codex_config_carries_the_chosen_effort() {
         assert_eq!(Thinking::default(), Thinking::Low);
-        assert_eq!(reasoning_effort(Thinking::Low), "model_reasoning_effort=\"low\"");
+        assert_eq!(
+            reasoning_effort(Thinking::Low),
+            "model_reasoning_effort=\"low\""
+        );
         assert_eq!(
             reasoning_effort(Thinking::Medium),
             "model_reasoning_effort=\"medium\""
         );
-        assert_eq!(reasoning_effort(Thinking::High), "model_reasoning_effort=\"high\"");
+        assert_eq!(
+            reasoning_effort(Thinking::High),
+            "model_reasoning_effort=\"high\""
+        );
         let mut cmd = Command::new("codex");
         configure_codex(&mut cmd, Thinking::High);
         let args: Vec<String> = cmd
