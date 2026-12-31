@@ -105,25 +105,25 @@ pub(super) fn imports(
             {
                 if supported(name) && known(&path) {
                     add(&path);
-                } else if path.extension().is_none() {
+                } else {
+                    // Append the extension. Replacing it would turn a dotted
+                    // name such as `user.service` into the unrelated `user.ts`.
+                    let candidates = |ext: &str| {
+                        [
+                            PathBuf::from(format!("{name}.{ext}")),
+                            path.join(format!("index.{ext}")),
+                        ]
+                    };
                     if common {
-                        for candidate in [path.with_extension("js"), path.join("index.js")] {
-                            if known(&candidate) {
-                                add(&candidate);
-                                break;
-                            }
+                        if let Some(first) = candidates("js").iter().find(|p| known(p)) {
+                            add(first);
                         }
                     } else {
                         // Bundlers differ on resolution order. Pick an omitted
                         // extension only when exactly one local source matches.
                         let mut matches = EXTENSIONS
                             .iter()
-                            .flat_map(|ext| {
-                                [
-                                    path.with_extension(ext),
-                                    path.join("index").with_extension(ext),
-                                ]
-                            })
+                            .flat_map(|ext| candidates(ext))
                             .filter(|p| known(p));
                         if let Some(only) = matches.next()
                             && matches.next().is_none()
@@ -186,5 +186,43 @@ mod tests {
                 "test/a.cjs"
             ]
         );
+    }
+
+    #[test]
+    fn omitted_extensions_keep_dots_in_the_module_name() {
+        let resolve = |code: &str, files: &[&str]| {
+            let mut found = vec![];
+            imports(
+                code,
+                Path::new("src"),
+                |p| files.iter().any(|f| Path::new(f) == p),
+                |p| found.push(p.to_str().unwrap().to_owned()),
+            );
+            found
+        };
+        let esm = "import {find} from './user.service';";
+        let cjs = "const {find} = require('./user.service');";
+        // A shorter sibling must never stand in for the dotted module.
+        let siblings = ["src/user.js", "src/user.ts"];
+        assert!(resolve(esm, &siblings).is_empty());
+        assert!(resolve(cjs, &siblings).is_empty());
+        assert_eq!(
+            resolve(esm, &["src/user.ts", "src/user.service.ts"]),
+            ["src/user.service.ts"]
+        );
+        assert_eq!(
+            resolve(cjs, &["src/user.js", "src/user.service.js"]),
+            ["src/user.service.js"]
+        );
+        assert_eq!(
+            resolve(esm, &["src/user.service/index.tsx"]),
+            ["src/user.service/index.tsx"]
+        );
+        assert_eq!(
+            resolve(cjs, &["src/user.service/index.js"]),
+            ["src/user.service/index.js"]
+        );
+        let both = ["src/user.service.js", "src/user.service.ts"];
+        assert!(resolve(esm, &both).is_empty());
     }
 }

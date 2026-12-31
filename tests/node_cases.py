@@ -70,6 +70,23 @@ class NodeTests:
         self.assertNotIn("other.js", traced)
         self.assertFalse(self.server.calls)
 
+    def test_node_plan_follows_dotted_module_names(self):
+        (self.root / "price.utils.js").write_text("exports.total = n => n - 1;\n")
+        (self.root / "price.js").write_text("exports.total = () => 0;\n")
+        (self.root / "price.test.js").write_text(
+            "const {test} = require('node:test');\n"
+            "const assert = require('node:assert/strict');\n"
+            "const {total} = require('./price.utils');\n"
+            "test('total', () => assert.equal(total(2), 3));\n"
+        )
+        subprocess.run(["git", "init", "-q"], cwd=self.root, env=self.env, check=True)
+        subprocess.run(["git", "add", "--", "*.js"], cwd=self.root, env=self.env, check=True)
+        plan = json.loads(self.run_cli("--plan", "fix total"))
+        self.assertEqual(plan["editable"], "price.utils.js")
+        self.assertEqual(plan["test"], "price.test.js")
+        self.assertEqual(plan["supporting"], [])
+        self.assertFalse(self.server.calls)
+
     def test_node_trace_jsx_and_extensionless_imports_requires_unique_source(self):
         (self.root / "Card.tsx").write_text(
             "import {Title} from './Title';\n"
