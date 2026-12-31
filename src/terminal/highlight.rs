@@ -7,12 +7,33 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-const RESET: &str = "\x1b[0m";
-const DIM: &str = "\x1b[2m";
-pub const GREEN: &str = "\x1b[38;5;114m";
-pub const RED: &str = "\x1b[38;5;210m";
-const ADD: &str = "\x1b[48;5;22m\x1b[38;5;120m";
-const REMOVE: &str = "\x1b[48;5;52m\x1b[38;5;210m";
+use totemcli::theme::{self, Theme};
+
+fn reset() -> &'static str {
+    theme::theme().reset
+}
+fn dim() -> &'static str {
+    theme::theme().dim
+}
+fn add() -> &'static str {
+    theme::theme().add
+}
+fn remove() -> &'static str {
+    theme::theme().remove
+}
+
+// Map the syntax colour ids produced by `token` to the active theme.
+fn ink(t: &Theme, code: u8) -> &'static str {
+    match code {
+        248 => t.comment,
+        186 => t.string,
+        204 => t.keyword,
+        81 => t.kind,
+        183 => t.number,
+        155 => t.call,
+        _ => "",
+    }
+}
 
 // Store only the content. In a large folded preview most rows never reach
 // the terminal. Padding with cells works even without background-color erase.
@@ -30,16 +51,17 @@ enum Padding {
 impl fmt::Display for Row {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let band = match self.tag {
-            ChangeTag::Insert => ADD,
-            ChangeTag::Delete => REMOVE,
+            ChangeTag::Insert => add(),
+            ChangeTag::Delete => remove(),
             ChangeTag::Equal => "",
         };
+        let reset = reset();
         write!(f, "  {band}")?;
         match self.padding {
-            Padding::Right(width) => write!(f, "{}{:width$}{RESET}", self.body, ""),
+            Padding::Right(width) => write!(f, "{}{:width$}{reset}", self.body, ""),
             // Terminals disagree on the width of emoji. Paint the background
             // first, then write the original glyphs over it from the left.
-            Padding::Under(width) => write!(f, "{:width$}\x1b[{width}D{}{RESET}", "", self.body),
+            Padding::Under(width) => write!(f, "{:width$}\x1b[{width}D{}{reset}", "", self.body),
         }
     }
 }
@@ -48,7 +70,7 @@ impl Row {
     pub fn note(text: String) -> Self {
         Self {
             tag: ChangeTag::Equal,
-            body: format!("{DIM}{text}"),
+            body: format!("{}{text}", dim()),
             padding: Padding::Right(0),
         }
     }
@@ -104,17 +126,17 @@ pub fn rows(tag: ChangeTag, gutter: &str, text: &str, path: &str, columns: usize
         match tag {
             ChangeTag::Equal => {
                 if !gutter.is_empty() {
-                    write!(body, "{DIM}{prefix:<gutter_width$}{RESET}").unwrap();
+                    write!(body, "{}{prefix:<gutter_width$}{}", dim(), reset()).unwrap();
                 }
                 syntax.paint(&mut body, code.len());
             }
             ChangeTag::Insert | ChangeTag::Delete => {
-                let ink = if tag == ChangeTag::Insert {
-                    "\x1b[38;5;194m"
+                let ink_code = if tag == ChangeTag::Insert {
+                    theme::theme().add_ink
                 } else {
-                    "\x1b[38;5;224m"
+                    theme::theme().remove_ink
                 };
-                write!(body, "{prefix:<gutter_width$}{ink}{code}").unwrap();
+                write!(body, "{prefix:<gutter_width$}{ink_code}{code}").unwrap();
             }
         }
         let padding = match tag {
@@ -199,7 +221,7 @@ impl<'a> Syntax<'a> {
             if self.color == 0 {
                 out.push_str(span);
             } else {
-                write!(out, "\x1b[38;5;{}m{span}{RESET}", self.color).unwrap();
+                write!(out, "{}{span}{}", ink(&theme::theme(), self.color), reset()).unwrap();
             }
             self.rest = rest;
             self.remaining -= take;
@@ -280,9 +302,10 @@ mod tests {
         for width in 12..=512 {
             for source in cases {
                 for (tag, gutter, start) in [
-                    (ChangeTag::Insert, "  9 + ", ADD),
-                    (ChangeTag::Delete, "  9 - ", REMOVE),
+                    (ChangeTag::Insert, "  9 + ", add()),
+                    (ChangeTag::Delete, "  9 - ", remove()),
                 ] {
+                    let reset = reset();
                     let mut recovered = String::new();
                     let code = expand_tabs(source);
                     let rows = rows(tag, gutter, source, "x.rs", width);
@@ -292,7 +315,7 @@ mod tests {
                         let rendered = row.to_string();
                         assert!(
                             rendered.starts_with(&format!("  {start}"))
-                                && rendered.ends_with(RESET)
+                                && rendered.ends_with(reset)
                         );
                         let band_width = width - 4;
                         assert!(text.width() <= band_width);

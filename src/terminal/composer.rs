@@ -15,7 +15,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use totemcli::{BAR, DOCK_HINT, DOCK_PROMPT, columns, dimensions, fit, footer};
+use totemcli::{bar, columns, dimensions, dock_hint, dock_prompt, fit, footer};
 use unicode_width::UnicodeWidthStr;
 
 // The prompt and foreground worker read the same local switch. The model
@@ -160,7 +160,7 @@ impl rustyline::highlight::Highlighter for Shortcuts {
         if default && prompt.starts_with('\n') {
             let (mut page, docked) = self.logo.prefix();
             if docked {
-                page.push_str(DOCK_PROMPT);
+                page.push_str(&dock_prompt());
             } else {
                 page.push_str("\n\x1b[1m  ❯ ");
             }
@@ -528,7 +528,11 @@ impl Hinter for Shortcuts {
         }
         let docked = self.logo.refresh(size, line, &status, &mut text);
         if !label.is_empty() {
-            let style = if docked { DOCK_HINT } else { "\x1b[2m" };
+            let style = if docked {
+                dock_hint()
+            } else {
+                "\x1b[2m".to_owned()
+            };
             text.insert_str(0, &format!("{style}{label}\x1b[0m"));
         }
         // Preview the same recipients as dispatch, with no model discovery
@@ -560,7 +564,7 @@ impl Hinter for Shortcuts {
             }
         };
         if docked {
-            write!(text, "\n{BAR}\x1b[0m\n{status}").unwrap();
+            write!(text, "\n{}\x1b[0m\n{status}", bar()).unwrap();
         } else {
             write!(text, "\n\x1b[2m{status}\x1b[0m").unwrap();
         }

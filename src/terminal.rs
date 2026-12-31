@@ -291,9 +291,10 @@ impl Session {
             "Already using"
         };
         let tick = if totemcli::styled() {
-            "\x1b[38;5;78m✓\x1b[0m"
+            let t = totemcli::theme();
+            format!("{}✓{}", t.ok, t.reset)
         } else {
-            "✓"
+            "✓".to_owned()
         };
         println!("  {tick} {verb} {label} for this chat");
         Ok(String::new())
@@ -1416,6 +1417,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
             "/open"
                 | "/add"
                 | "/switch"
+                | "/theme"
                 | "/default"
                 | "/agent"
                 | "/backup"

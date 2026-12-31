@@ -3,11 +3,22 @@ use std::{env, io::IsTerminal};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub mod mark;
+pub mod theme;
+
+pub use theme::{Theme, theme};
+
+// Colour still requires a terminal, no NO_COLOR and a capable TERM. Themes
+// only choose which escape strings those gates may emit.
+pub fn color_allowed(tty: bool, no_color: bool, term_dumb: bool) -> bool {
+    tty && !no_color && !term_dumb
+}
 
 pub fn styled() -> bool {
-    std::io::stdout().is_terminal()
-        && env::var_os("NO_COLOR").is_none()
-        && env::var("TERM").as_deref() != Ok("dumb")
+    color_allowed(
+        std::io::stdout().is_terminal(),
+        env::var_os("NO_COLOR").is_some(),
+        env::var("TERM").as_deref() == Ok("dumb"),
+    )
 }
 
 pub fn columns() -> usize {
@@ -95,6 +106,7 @@ pub fn header(columns: usize, project: &str, decorated: bool) -> String {
         let folder = folder(project, room);
         return format!("\n  {title}\n  {folder}\n");
     }
+    let t = theme();
     let mut out = String::from("\n");
     for (i, mark) in MARK.iter().enumerate() {
         out.push_str("   ");
@@ -104,11 +116,17 @@ pub fn header(columns: usize, project: &str, decorated: bool) -> String {
             if i == 5 {
                 let path = folder(project, columns - 21);
                 let end = path.rfind('/').map_or(0, |p| p + 1);
-                out.push_str(&format!("\x1b[2m{}\x1b[0m{}", &path[..end], &path[end..]));
+                out.push_str(&format!(
+                    "{}{}{}{}",
+                    t.dim,
+                    &path[..end],
+                    t.reset,
+                    &path[end..]
+                ));
             } else {
                 out.push_str(WORD[i - 1]);
                 if i == 3 && columns >= 60 {
-                    out.push_str(&format!("  \x1b[2mcli  v{version}\x1b[0m"));
+                    out.push_str(&format!("  {}cli  v{version}{}", t.dim, t.reset));
                 }
             }
         }
@@ -122,10 +140,26 @@ pub fn rule(columns: usize) -> String {
 }
 
 pub const PLACEHOLDER: &str = "What should we build?";
-pub const BAR: &str = "\x1b[48;5;236m\x1b[2K";
-pub const DOCK_PROMPT: &str =
-    "\x1b[48;5;236m\x1b[2K\x1b[0m\n\x1b[48;5;236m\x1b[2K\x1b[38;5;255m  ❯ ";
-pub const DOCK_HINT: &str = "\x1b[48;5;236m\x1b[38;5;250m";
+// Docked composer escapes. The theme applies whenever colour is allowed;
+// callers already gate these on `styled()` for tty and NO_COLOR.
+pub fn bar() -> String {
+    if !styled() {
+        return String::new();
+    }
+    theme().bar.to_owned()
+}
+pub fn dock_prompt() -> String {
+    if !styled() {
+        return "\n  ❯ ".to_owned();
+    }
+    theme().dock_prompt.to_owned()
+}
+pub fn dock_hint() -> String {
+    if !styled() {
+        return String::new();
+    }
+    theme().dock_hint.to_owned()
+}
 
 pub fn shortcuts(columns: usize) -> &'static str {
     match columns {
@@ -148,13 +182,21 @@ pub fn empty_dock(columns: usize, rows: usize, status: &str) -> String {
     let label = empty_prompt(columns, placeholder(status));
     let footer = footer(columns, status, shortcuts(columns));
     let top = rows.saturating_sub(3);
-    format!("\x1b[{top};1H{DOCK_PROMPT}{DOCK_HINT}{label}\x1b[0m\n{BAR}\x1b[0m\n{footer}")
+    let t = theme();
+    format!(
+        "\x1b[{top};1H{}{}{label}{}\n{}{}\n{footer}",
+        t.dock_prompt, t.dock_hint, t.reset, t.bar, t.reset
+    )
 }
 
 pub fn masthead(columns: usize, project: &str) -> String {
     let path = folder(project, columns.saturating_sub(7));
     let version = env!("CARGO_PKG_VERSION");
-    format!("\n  ✦  \x1b[1mTotemCLI\x1b[0m  \x1b[2mv{version}\n     {path}\x1b[0m\n")
+    let t = theme();
+    format!(
+        "\n  ✦  {}TotemCLI{}  {}v{version}\n     {path}{}\n",
+        t.bold, t.reset, t.dim, t.reset
+    )
 }
 
 pub fn empty_prompt(columns: usize, placeholder: &str) -> String {
@@ -196,8 +238,10 @@ pub fn welcome(columns: usize) -> String {
         let line = rule(columns);
         let placeholder = empty_prompt(columns, PLACEHOLDER);
         let status = footer(columns, example, shortcuts(columns));
+        let t = theme();
         text.push_str(&format!(
-            "\n\x1b[2m{line}\x1b[0m\n  ❯ \x1b[2m{placeholder}\n{line}\n{status}\x1b[0m\n"
+            "\n{}{line}{}\n  ❯ {}{placeholder}\n{line}\n{status}{}\n",
+            t.dim, t.reset, t.dim, t.reset
         ));
     }
     text
