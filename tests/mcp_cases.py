@@ -22,6 +22,96 @@ def mcp_http(handler, body):
         headers.get("Mcp-Session-Id"),
         headers.get("MCP-Protocol-Version"),
     ))
+    if handler.path in ("/mcp/expired", "/mcp/expired-call"):
+        if method == "initialize":
+            assert headers.get("Mcp-Session-Id") is None
+            count = handler.server.expired_initializations + 1
+            handler.server.expired_initializations = count
+            session = f"fixture-session-{count}"
+            msg = {
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {
+                    "protocolVersion": body["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {
+                        "name": "expiry-fixture",
+                        "version": "1",
+                    },
+                },
+            }
+            payload = json.dumps(msg).encode()
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Mcp-Session-Id", session)
+            handler.send_header("Content-Length", str(len(payload)))
+            handler.end_headers()
+            handler.wfile.write(payload)
+            return
+
+        session = headers.get("Mcp-Session-Id")
+
+        if method == "notifications/initialized":
+            expected = (
+                f"fixture-session-{handler.server.expired_initializations}"
+            )
+            if session != expected:
+                handler.send_response(400)
+                handler.send_header("Content-Length", "0")
+                handler.end_headers()
+                return
+
+            handler.server.expired_initialized.append(session)
+            handler.send_response(202)
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+            return
+
+        if method == "tools/list":
+            if (
+                handler.path == "/mcp/expired"
+                and session == "fixture-session-1"
+            ):
+                handler.send_response(404)
+                handler.send_header("Content-Length", "0")
+                handler.end_headers()
+                return
+
+            expected = (
+                f"fixture-session-{handler.server.expired_initializations}"
+            )
+            if (
+                session != expected
+                or session not in handler.server.expired_initialized
+            ):
+                handler.send_response(400)
+                handler.send_header("Content-Length", "0")
+                handler.end_headers()
+                return
+
+            msg = {
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"tools": [TOOL]},
+            }
+            handler.reply(json.dumps(msg))
+            return
+
+        if (
+            handler.path == "/mcp/expired-call"
+            and method == "tools/call"
+            and session == "fixture-session-1"
+        ):
+            handler.send_response(404)
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+            return
+
+        handler.send_response(400)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+        return
+
     if handler.path == "/mcp/redirect":
         handler.send_response(307)
         handler.send_header("Location", "/mcp/copied")
@@ -103,6 +193,8 @@ class McpTests:
         home = self.root.parent
         self.env.update(HOME=str(home), TEST_BEARER="local-fixture")
         self.server.metadata = []
+        self.server.expired_initializations = 0
+        self.server.expired_initialized = []
         folder = home / ".codex"
         folder.mkdir()
         path = home / "fixture.py"
@@ -117,8 +209,18 @@ class McpTests:
         )
         remote = dict(type="http", headers={"Authorization": "Bearer local-fixture"})
         servers = {
-            name: dict(remote, url=self.env["TOTEMCODE_ROUTER_URL"] + "/mcp" + suffix)
-            for name, suffix in [("shared", ""), ("denied", "/denied"), ("wrong", "/wrong"), ("redir", "/redirect")]
+            name: dict(
+                remote,
+                url=self.env["TOTEMCODE_ROUTER_URL"] + "/mcp" + suffix,
+            )
+            for name, suffix in [
+                ("shared", ""),
+                ("denied", "/denied"),
+                ("wrong", "/wrong"),
+                ("redir", "/redirect"),
+                ("expired", "/expired"),
+                ("expired-call", "/expired-call"),
+            ]
         }
         settings = {
             "mcpServers": servers,
@@ -267,6 +369,134 @@ class McpTests:
         self.assertEqual(sum(b["method"] == "tools/call" for _, b in self.server.calls), 1)
         self.assertNotIn("/mcp/copied", [p for p, _ in self.server.calls])
         self.quit(master, proc)
+
+    def test_mcp_http_does_not_replay_tools_call_after_expiry(self):
+        self.mcp_fixtures()
+        master, proc, prompt = self.interactive()
+        prompt()
+        try:
+            self.mcp_open(master, prompt, "expired-call")
+            self.wizard(master, b"/mcp call lookup\r", "[y/N]")
+            output = prompt("y", wait_for="MCP session expired")
+            self.assertIn("not retried", output)
+
+            requests = [
+                body for request_path, body in self.server.calls
+                if request_path == "/mcp/expired-call"
+            ]
+            self.assertEqual(
+                [body["method"] for body in requests],
+                [
+                    "initialize",
+                    "notifications/initialized",
+                    "tools/list",
+                    "tools/call",
+                    "initialize",
+                    "notifications/initialized",
+                ],
+            )
+            self.assertEqual(
+                sum(body["method"] == "tools/call" for body in requests),
+                1,
+                "An expired tools/call must never be replayed.",
+            )
+
+            self.assertEqual(
+                [session for _, session, _ in self.server.metadata],
+                [
+                    None,
+                    "fixture-session-1",
+                    "fixture-session-1",
+                    "fixture-session-1",
+                    None,
+                    "fixture-session-2",
+                ],
+            )
+            self.assertEqual(
+                [version for _, _, version in self.server.metadata],
+                [
+                    None,
+                    "2025-11-25",
+                    "2025-11-25",
+                    "2025-11-25",
+                    None,
+                    "2025-11-25",
+                ],
+                "The protocol-version header must be omitted on initialize "
+                "and restored on subsequent requests.",
+            )
+            self.assertTrue(
+                all(auth for auth, _, _ in self.server.metadata),
+                "Authorization must survive session renewal.",
+            )
+            self.assertEqual(
+                self.server.expired_initialized,
+                ["fixture-session-1", "fixture-session-2"],
+            )
+        finally:
+            self.quit(master, proc)
+
+    def test_mcp_http_recovers_expired_session(self):
+        self.mcp_fixtures()
+        master, proc, prompt = self.interactive()
+        prompt()
+        try:
+            self.mcp_open(master, prompt, "expired")
+
+            requests = [
+                body for path, body in self.server.calls
+                if path == "/mcp/expired"
+            ]
+
+            self.assertEqual(
+                [body["method"] for body in requests],
+                [
+                    "initialize",
+                    "notifications/initialized",
+                    "tools/list",
+                    "initialize",
+                    "notifications/initialized",
+                    "tools/list",
+                ],
+            )
+
+            self.assertEqual(
+                [session for _, session, _ in self.server.metadata],
+                [
+                    None,
+                    "fixture-session-1",
+                    "fixture-session-1",
+                    None,
+                    "fixture-session-2",
+                    "fixture-session-2",
+                ],
+            )
+            self.assertEqual(
+                [version for _, _, version in self.server.metadata],
+                [
+                    None,
+                    "2025-11-25",
+                    "2025-11-25",
+                    None,
+                    "2025-11-25",
+                    "2025-11-25",
+                ],
+                "The protocol-version header must be omitted on initialize "
+                "and restored on subsequent requests.",
+            )
+
+            self.assertTrue(
+                all(auth for auth, _, _ in self.server.metadata),
+                "Authorization must survive session renewal.",
+            )
+            self.assertEqual(
+                self.server.expired_initialized,
+                ["fixture-session-1", "fixture-session-2"],
+            )
+            self.assertEqual(self.server.expired_initializations, 2)
+
+        finally:
+            self.quit(master, proc)
 
     def test_mcp_shutdown_during_nested_prompts(self):
         log = self.mcp_fixtures()

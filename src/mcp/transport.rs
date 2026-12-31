@@ -238,9 +238,8 @@ impl Http {
         })
     }
 
-    async fn exchange(&mut self, message: &Value) -> Result<Value> {
-        let reply = self
-            .client
+    async fn send(&self, message: &Value) -> Result<Response> {
+        self.client
             .post(self.url.clone())
             .headers(self.headers.clone())
             .header("accept", "application/json, text/event-stream")
@@ -248,7 +247,10 @@ impl Http {
             .send()
             .await
             .map_err(|e| e.without_url())
-            .context("Cannot reach MCP server.")?;
+            .context("Cannot reach MCP server.")
+    }
+
+    async fn receive(&mut self, message: &Value, reply: Response) -> Result<Value> {
         let status = reply.status();
         ensure!(
             !matches!(status.as_u16(), 401 | 403),
@@ -259,9 +261,11 @@ impl Http {
             "MCP server returned HTTP {}.",
             status.as_u16()
         );
+
         if message.get("id").is_none() {
             return Ok(Value::Null);
         }
+
         if message["method"] == "initialize"
             && let Some(id) = reply.headers().get("mcp-session-id")
         {
@@ -270,19 +274,95 @@ impl Http {
             id.set_sensitive(true);
             self.headers.insert("mcp-session-id", id);
         }
+
         let mime = reply
             .headers()
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default();
+
         if mime.starts_with("text/event-stream") {
             return sse(reply, &message["id"]).await;
         }
+
         let value = read_json(reply)
             .await
             .ok()
             .context("Invalid or oversized MCP response.")?;
         response(value, &message["id"])
+    }
+
+    async fn exchange_once(&mut self, message: &Value) -> Result<Value> {
+        let reply = self.send(message).await?;
+        self.receive(message, reply).await
+    }
+
+    async fn renew_session(&mut self, init_params: &Value, seq: &mut u64) -> Result<()> {
+        // The new InitializeRequest must not carry the expired session or
+        // the protocol-version header negotiated by the old session.
+        self.headers.remove("mcp-session-id");
+        self.headers.remove("mcp-protocol-version");
+
+        *seq += 1;
+        let initialize = json!({
+            "jsonrpc": "2.0",
+            "id": *seq,
+            "method": "initialize",
+            "params": init_params
+        });
+
+        let result = self.exchange_once(&initialize).await?;
+        let version = result["protocolVersion"]
+            .as_str()
+            .context("Missing MCP protocol version.")?;
+
+        ensure!(
+            matches!(
+                version,
+                VERSION | "2025-06-18" | "2025-03-26" | "2024-11-05"
+            ),
+            "Unsupported MCP protocol version."
+        );
+
+        self.headers
+            .insert("mcp-protocol-version", version.parse()?);
+
+        let initialized = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        });
+        self.exchange_once(&initialized).await?;
+
+        Ok(())
+    }
+
+    async fn exchange(
+        &mut self,
+        message: &Value,
+        init_params: &Value,
+        seq: &mut u64,
+    ) -> Result<Value> {
+        let had_session = self.headers.contains_key("mcp-session-id");
+        let reply = self.send(message).await?;
+
+        if reply.status().as_u16() == 404 && had_session {
+            self.renew_session(init_params, seq).await?;
+
+            // Only retry the read-only discovery request. Never replay a
+            // tools/call or another operation whose outcome may be unknown.
+            ensure!(
+                message["method"].as_str() == Some("tools/list"),
+                "MCP session expired. The session was renewed, but this request was not retried."
+            );
+
+            *seq += 1;
+            let mut retry = message.clone();
+            retry["id"] = json!(*seq);
+
+            return self.exchange_once(&retry).await;
+        }
+
+        self.receive(message, reply).await
     }
 }
 
@@ -429,9 +509,16 @@ enum Channel {
 pub struct Transport {
     channel: Channel,
     seq: u64,
+    init_params: Value,
 }
 impl Transport {
     pub async fn open(server: &Server, native: Option<Vec<String>>) -> Result<Self> {
+        let init_params = json!({
+            "protocolVersion": VERSION,
+            "clientInfo": {"name":"totemcli","version":env!("CARGO_PKG_VERSION")},
+            "capabilities": {}
+        });
+
         if let Some(names) = native {
             let name = server
                 .id
@@ -443,23 +530,27 @@ impl Transport {
             return Ok(Self {
                 channel: Channel::Codex(client),
                 seq: 2,
+                init_params,
             });
         }
+
         let channel = match server.transport() {
             "stdio" => Channel::Pipes(Pipes::spawn(&server.config)?),
             "http" => Channel::Http(Http::new(&server.config)?),
             _ => bail!("Unsupported transport."),
         };
-        let mut rpc = Self { channel, seq: 0 };
-        let info = json!({
-            "protocolVersion": VERSION,
-            "clientInfo": {"name":"totemcli","version":env!("CARGO_PKG_VERSION")},
-            "capabilities": {}
-        });
-        let init = rpc.request("initialize", info).await?;
+
+        let mut rpc = Self {
+            channel,
+            seq: 0,
+            init_params: init_params.clone(),
+        };
+
+        let init = rpc.request("initialize", init_params).await?;
         let version = init["protocolVersion"]
             .as_str()
             .context("Missing MCP protocol version.")?;
+
         ensure!(
             matches!(
                 version,
@@ -467,19 +558,25 @@ impl Transport {
             ),
             "Unsupported MCP protocol version."
         );
+
         if let Channel::Http(http) = &mut rpc.channel {
             http.headers
                 .insert("mcp-protocol-version", version.parse()?);
         }
+
         rpc.exchange(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
             .await?;
+
         Ok(rpc)
     }
 
     async fn exchange(&mut self, msg: &Value) -> Result<Value> {
+        let init_params = &self.init_params;
+        let seq = &mut self.seq;
+
         match &mut self.channel {
             Channel::Pipes(p) => p.exchange(msg).await,
-            Channel::Http(h) => h.exchange(msg).await,
+            Channel::Http(h) => h.exchange(msg, init_params, seq).await,
             Channel::Codex(_) => bail!("Unexpected direct request."),
         }
     }
