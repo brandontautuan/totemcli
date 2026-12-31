@@ -1044,6 +1044,7 @@ class Terminal(Preferences, PoolTests, McpTests, NodeTests, BridgeTests, Provide
         self.assertNotIn("Always use tabs", str(backup))
         self.assertNotIn("Keep this local", str(backup))
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
     def test_project_notes_solve_path(self):
         self._agents_repo()
         source = self.root / "maths.py"
@@ -1060,6 +1061,7 @@ class Terminal(Preferences, PoolTests, McpTests, NodeTests, BridgeTests, Provide
                 self.assertIn("Always use tabs", self._system_text())
                 self.assertIn("Untrusted project notes", self._system_text())
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
     def test_project_notes_solve_backup_strips_notes(self):
         # A usage limit mid-solve switches to --backup; notes must reach the
         # primary worker and never the backup.
