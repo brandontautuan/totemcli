@@ -42,6 +42,33 @@ impl Window {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Thinking {
+    #[default]
+    Low,
+    Medium,
+    High,
+}
+
+impl Thinking {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            _ => bail!("Choose low, medium or high for thinking."),
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -50,6 +77,7 @@ pub struct Settings {
     pub auto_backup: bool,
     pub ask_edits: bool,
     pub window: Window,
+    pub thinking: Thinking,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub native_models: std::collections::BTreeMap<String, String>,
 }
@@ -263,6 +291,19 @@ fn compact_keeps_the_newest_question_and_both_ends_of_a_long_answer() {
     let reply = state.history[1]["content"].as_str().unwrap();
     assert!(reply.starts_with("start ") && reply.ends_with(" end"));
     assert!(state.history_bytes() <= Window::Lean.budget().1);
+}
+
+#[test]
+fn thinking_levels_parse_and_reject_bad_values() {
+    use super::Thinking;
+    assert_eq!(Thinking::default(), Thinking::Low);
+    assert_eq!(Thinking::parse("low").unwrap(), Thinking::Low);
+    assert_eq!(Thinking::parse("medium").unwrap(), Thinking::Medium);
+    assert_eq!(Thinking::parse("high").unwrap(), Thinking::High);
+    assert!(Thinking::parse("max").is_err());
+    assert!(Thinking::parse("").is_err());
+    assert!(Thinking::parse("HIGH").is_err());
+    assert_eq!(Thinking::Medium.name(), "medium");
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -409,3 +409,55 @@ if task == "slow":
             self.assertEqual(any(k.startswith("model_instructions_file=") for k in flags), i == 0)
         self.assertIn("Retain this requirement", str(records[-1][1]))
         self.assertEqual(self.run_cli("--model", "codex", "hi").strip(), "plain output")
+
+    def test_thinking_flag_and_slash_command_reach_codex(self):
+        bins = self.event_worker()
+        m, p, ask = self.interactive("--model", "codex", "--thinking", "high")
+        ask()
+        ask("one")
+        ask("/thinking medium")
+        ask("two")
+        self.quit(m, p)
+        records = [json.loads(x) for x in (bins / "events").read_text().splitlines()]
+        self.assertEqual(len(records), 2)
+        self.assertIn('model_reasoning_effort="high"', records[0][0])
+        self.assertIn('model_reasoning_effort="medium"', records[1][0])
+        for bad in ("max", "typo"):
+            result = subprocess.run(
+                [self.cli, "--thinking", bad, "hi"],
+                cwd=self.root,
+                env=self.env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Choose low, medium or high", result.stderr)
+        missing = subprocess.run(
+            [self.cli, "--thinking"],
+            cwd=self.root,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("Expected low, medium or high", missing.stderr)
+        self.assertFalse((bins / "requests").exists())
+        self.assertFalse(self.server.calls)
+        self.assertIn("--thinking", self.run_cli("--help"))
+        self.assertNotIn("low effort", self.run_cli("--help"))
+
+    def test_thinking_unknown_slash_command_keeps_current_level(self):
+        bins = self.event_worker()
+        m, p, ask = self.interactive("--model", "codex")
+        ask()
+        out = ask("/thinking ultra")
+        self.assertIn("Choose low, medium or high", out)
+        self.assertIn("Thinking low", ask("/thinking"))
+        ask("one")
+        self.quit(m, p)
+        record = json.loads((bins / "events").read_text().splitlines()[0])
+        self.assertIn('model_reasoning_effort="low"', record[0])
+        self.assertFalse((bins / "requests").exists())
+        self.assertFalse(self.server.calls)

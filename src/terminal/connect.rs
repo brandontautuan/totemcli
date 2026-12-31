@@ -300,6 +300,7 @@ impl Session {
             }
         }
         self.provider.adopt(candidate);
+        self.provider.set_thinking(self.state.settings.thinking);
         self.reset_account(model);
         if remember {
             let scope = journal::preference_scope(&self.provider, &self.profiles)?;
@@ -456,6 +457,7 @@ impl Session {
             false
         };
         self.provider.pool.add(spec, client, save)?;
+        self.provider.set_thinking(self.state.settings.thinking);
         if self.provider.pool.members.len() == 1 {
             self.state.routes.clear();
         }
