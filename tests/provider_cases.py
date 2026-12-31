@@ -226,3 +226,20 @@ class ProviderTests:
                 self.assertEqual(proc.stdout, "")
                 self.assertEqual(len(self.server.calls), 1)
             self.assertEqual(path.read_text(), original)
+
+    def test_events_flag_emits_ndjson_and_keeps_json_untouched(self):
+        import subprocess
+        proc = subprocess.run([self.cli, "--events", "--model", "chat-completions:test", "say hi"],
+                              cwd=self.root, env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rows = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertTrue(rows, proc.stdout)
+        self.assertEqual(rows[0]["event"], "start")
+        self.assertEqual(rows[-1]["event"], "done")
+        deltas = "".join(r.get("text", "") for r in rows if r["event"] == "delta")
+        self.assertTrue(deltas.strip(), rows)
+        # --json still prints exactly one JSON object on stdout.
+        plain = self.run_cli("--json", "--model", "chat-completions:test", "say hi")
+        self.assertIsInstance(json.loads(plain), dict)
+        # --events refuses to mix with --json.
+        self.run_cli("--events", "--json", "--model", "chat-completions:test", "say hi", success=False)

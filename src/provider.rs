@@ -42,6 +42,12 @@ impl Output {
     }
 
     fn print(self, text: &str) -> Result<()> {
+        if crate::events::on() {
+            // The event stream is the output in --events mode; prose is
+            // delivered as a done event, never mixed into stdout.
+            crate::events::delta(&clean(text));
+            return Ok(());
+        }
         crate::terminal::before_reply();
         if !self.silent()
             && !(self == Self::WithTools && Call::parse(text).is_some())
@@ -734,17 +740,21 @@ async fn stream_text(mut response: Response, output: Output, wire: Wire) -> Resu
         }
         waiting &= text.is_empty();
         if !output.silent() && text.len() != printed && (printed != 0 || !output.pending(&text)) {
-            if printed == 0 {
-                crate::terminal::before_reply();
+            if crate::events::on() {
+                crate::events::delta(&clean(&text[printed..]));
+            } else {
+                if printed == 0 {
+                    crate::terminal::before_reply();
+                }
+                reply::write(&clean(&text[printed..]), false)?;
             }
-            reply::write(&clean(&text[printed..]), false)?;
             printed = text.len();
         }
         if stopped {
             break;
         }
     }
-    if printed != 0 {
+    if printed != 0 && !crate::events::on() {
         reply::write("", true)?;
     }
     ensure!(

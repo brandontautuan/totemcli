@@ -2,6 +2,7 @@ mod bridge;
 mod computer;
 mod continuity;
 mod doctor;
+mod events;
 mod images;
 use continuity::{Turn, Window};
 mod jobs;
@@ -42,6 +43,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   --mcp            Serve selected files, checks and patch previews over MCP stdio
   --acp            Serve an ACP v1 editor session on stdio with --model NAME
   --json           One JSON result for a question, --edit, --solve, --preview or --check
+  --events         Newline-delimited JSON events on stdout: start, delta, done, error
   --preview        With --json, check exact edits or a Git diff from stdin without a model
   --plan TASK      Preview tracked source, regression and supporting files as JSON
   --trace          Include local imports of --file in a read-only question
@@ -1633,11 +1635,21 @@ fn output_line(value: impl std::fmt::Display) -> io::Result<()> {
 
 fn main() -> Result<()> {
     let mut starting = None;
+    if env::args().skip(1).any(|arg| arg == "--events") {
+        events::enable();
+        events::emit("start", json!({}));
+    }
     let result = launch(&mut starting);
     if result.is_err()
         && let Some(operation) = starting
     {
         operation.error("setup")?;
+    }
+    if events::on() {
+        match &result {
+            Ok(()) => events::emit("done", json!({"exit": 0})),
+            Err(e) => events::emit("error", json!({"message": e.to_string(), "exit": 1})),
+        }
     }
     result
 }
@@ -1708,6 +1720,7 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
     let mut explicit_model = false;
     let mut protocol = None;
     let mut json_mode = false;
+    let mut events = false;
     let mut preview = false;
     let mut test = None;
     let mut pytest = false;
@@ -1752,6 +1765,7 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
             "--create" => created.push(args.next().context("Expected a new file path")?),
             "--edit" => edit = true,
             "--json" => json_mode = true,
+            "--events" => events = true,
             "--preview" => preview = true,
             "--solve" => solve = true,
             "--plan" => plan = true,
@@ -1820,6 +1834,10 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
     ensure!(
         !preview || json_mode,
         "Use --preview with --json and an edits object or Git diff on stdin."
+    );
+    ensure!(
+        !events || (!json_mode && protocol.is_none()),
+        "Use --events on its own, without --json, --mcp or --acp."
     );
     if protocol.is_some() || json_mode {
         ensure!(
