@@ -55,6 +55,27 @@ class NodeTests:
         self.assertNotIn("untracked.ts", traced)
         self.assertEqual(self.server.calls, [])
 
+    def test_node_trace_static_template_literal_imports(self):
+        (self.root / "entry.js").write_text(
+            "const esm = () => import(`./helper.js`);\n"
+            "const cjs = require(`./legacy.js`);\n"
+            "const dynamicEsm = name => import(`./${name}.js`);\n"
+            "const dynamicCjs = name => require(`./${name}.js`);\n"
+        )
+        (self.root / "helper.js").write_text("export const value = 42;\n")
+        (self.root / "legacy.js").write_text("module.exports = 42;\n")
+
+        # If interpolated templates are incorrectly treated as static paths,
+        # this literal filename would be discovered.
+        (self.root / "${name}.js").write_text("module.exports = 'decoy';\n")
+
+        traced = self.run_cli("--file", "entry.js", "--trace")
+
+        self.assertIn("helper.js", traced)
+        self.assertIn("legacy.js", traced)
+        self.assertNotIn("${name}.js", traced)
+        self.assertFalse(self.server.calls)
+
     def test_node_commonjs_trace_avoids_false_matches(self):
         (self.root / "entry.cjs").write_text(
             "const a = require('./lib'); const b = require('./util');\n"

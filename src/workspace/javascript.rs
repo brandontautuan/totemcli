@@ -48,19 +48,22 @@ fn next<'a>(text: &'a str, i: &mut usize) -> Option<Token<'a>> {
                 *i += 1;
                 *i += text[*i..].find("*/")? + 2;
             }
-            b'\'' | b'"' | 96 => {
+            b'\'' | b'"' | b'`' => {
                 let start = *i;
+                let mut interpolated = false;
                 while let Some(&c) = bytes.get(*i) {
                     *i += 1;
                     if c == b {
-                        return Some(if b == 96 {
-                            Token::Punct(b)
-                        } else {
+                        return Some(if b != b'`' || !interpolated {
                             Token::Literal(&text[start..*i - 1])
+                        } else {
+                            Token::Punct(b)
                         });
                     }
                     if c == b'\\' {
                         *i += 1;
+                    } else if b == b'`' && c == b'$' && bytes.get(*i) == Some(&b'{') {
+                        interpolated = true;
                     }
                 }
                 return None;
@@ -147,6 +150,26 @@ pub(super) fn imports(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resolves_static_template_literals_but_not_interpolated_ones() {
+        let code = r#"
+            const esm = () => import(`./helper.js`);
+            const cjs = require(`./legacy.js`);
+            const dynamicEsm = name => import(`./${name}.js`);
+            const dynamicCjs = name => require(`./${name}.js`);
+        "#;
+
+        let mut found = vec![];
+        imports(
+            code,
+            Path::new("test"),
+            |_| true,
+            |p| found.push(p.display().to_string()),
+        );
+
+        assert_eq!(found, ["test/helper.js", "test/legacy.js"]);
+    }
+
     #[test]
     fn only_relative_literal_dependencies_inside_the_project() {
         let code = r#"
