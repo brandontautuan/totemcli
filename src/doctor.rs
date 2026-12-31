@@ -10,7 +10,23 @@ use std::{
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-const CHILD_ENV: &[&str] = &["PATH", "HOME", "TERM", "LANG", "LC_ALL", "TMPDIR"];
+const CHILD_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    // Windows probes need the console and profile variables.
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+];
 
 pub const HELP: &str = "\
 totemcli doctor · local health report · no model call
@@ -215,10 +231,9 @@ fn env_names() -> Vec<String> {
 }
 
 fn home_dir() -> Result<PathBuf, &'static str> {
-    let Some(raw) = env::var_os("HOME") else {
+    let Some(home) = crate::journal::home() else {
         return Err("HOME is not set");
     };
-    let home = PathBuf::from(raw);
     if !home.is_absolute() {
         return Err("HOME is not an absolute path");
     }
@@ -308,6 +323,8 @@ pub fn run() -> bool {
                     .to_owned(),
             );
         }
+    } else if cfg!(windows) {
+        lines.push("  [info] Native checks are not supported on Windows. For isolated Python or node:test checks, set TOTEMCLI_VERIFY_IMAGE to a local Docker image ID.".to_owned());
     } else {
         lines.push("  [info] Native checks run only on macOS. For isolated Python or node:test checks, set TOTEMCLI_VERIFY_IMAGE to a local Docker image ID.".to_owned());
     }
@@ -325,6 +342,7 @@ pub fn run() -> bool {
                     );
                 }
                 Ok(meta) if crate::journal::ensure_private(&dir, false).is_ok() => {
+                    let _ = &meta;
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
@@ -438,7 +456,10 @@ pub fn run() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_line, run_capture, version};
+    #[cfg(unix)]
+    use super::run_capture;
+    use super::{first_line, version};
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
     #[test]

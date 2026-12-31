@@ -103,6 +103,10 @@ fn sync_dirs(root: &Path, files: &[Change]) -> Result<()> {
             File::open(root.join(parent))?.sync_all()?;
         }
     }
+    // Directory fsync is a POSIX durability step. Windows uses its own
+    // flush semantics, so there is nothing to do here.
+    #[cfg(not(unix))]
+    let _ = (root, files);
     Ok(())
 }
 

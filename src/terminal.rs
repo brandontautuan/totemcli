@@ -506,7 +506,7 @@ impl Session {
         warning: Option<String>,
         updates: update::Updates,
     ) -> motion::Logo {
-        let project = env::var_os("HOME")
+        let project = crate::journal::home()
             .and_then(|home| self.root.strip_prefix(home).ok())
             .map(|path| std::path::Path::new("~").join(path))
             .unwrap_or_else(|| {
@@ -968,6 +968,9 @@ pub async fn run(session: Session, warning: Option<String>) -> Result<()> {
         }
         result
     }
+    // Minimal Windows path: rustyline provides the line editor and Ctrl+C,
+    // but the raw-mode dock (live.rs), SIGWINCH resize and exit-signal cleanup
+    // are Unix-only. Everything still runs in one process without them.
     #[cfg(not(unix))]
     conversation(session, warning).await
 }

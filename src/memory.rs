@@ -87,7 +87,7 @@ impl Project {
 
     fn open(session: &Session) -> Result<Option<Self>> {
         let model = &session.state.model;
-        if session.journal.is_some() || model.is_empty() || std::env::var_os("HOME").is_none() {
+        if session.journal.is_some() || model.is_empty() || journal::home().is_none() {
             return Ok(None);
         }
         let home = journal::private_dir()?;

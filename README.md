@@ -45,6 +45,21 @@ totem
 
 The archive contains native Rust binaries for macOS and Linux on arm64 and x64. It runs without an install script or a model download. For a one-off run of the npm registry version, use `npx totemcli@latest`. Check the version first because GitHub and npm publish separately.
 
+### Windows (experimental)
+
+Windows support is experimental and buildable from source (MSVC toolchain). The
+basic interactive editor, local history, `/find` (via Git) and MCP stdio are the
+intended baseline. Several Unix-only paths have a runtime fallback and report
+`not supported on Windows: …` when selected:
+
+- The live draft dock, raw-mode key handling, `SIGWINCH` resize and exit-signal cleanup in `src/terminal.rs` are Unix-only. Windows uses rustyline's line editor directly.
+- `/connect`'s hidden API key prompt requires `TOTEMCLI_BASE_URL` and `TOTEMCLI_API_KEY` in the environment instead. There is no OS credential store (macOS Keychain / Linux `secret-tool`).
+- Image clipboard paste and macOS screenshots are unavailable; drop a PNG/JPEG path in the prompt or use `/image PATH`.
+- Isolated native checks (`--test`, `--check`, `--solve`) require macOS or a local Docker image (`TOTEMCLI_VERIFY_IMAGE`, container support itself is Unix-only). Desktop control (`--computer`) requires macOS. The AWS router (`connect.sh`) is a POSIX shell script.
+- `HOME` is used when set (Git Bash, MSYS); otherwise `USERPROFILE`.
+
+Prebuilt Windows binaries are not published yet.
+
 ### Updates
 
 A green **↑ Update available** notice shows your installed and available versions. Type `/update` to see the command for your installation. Run it in your shell, then restart TotemCLI. For a manual install, use the [release downloads](https://github.com/brandontautuan/totemcli/releases/latest).

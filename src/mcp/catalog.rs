@@ -83,7 +83,7 @@ pub struct Catalog {
 
 pub fn list(root: &Path) -> Catalog {
     let mut catalog = Catalog::default();
-    let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+    let Some(home) = crate::journal::home() else {
         return catalog;
     };
     let codex = env::var_os("CODEX_HOME")

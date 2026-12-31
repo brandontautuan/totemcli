@@ -647,6 +647,10 @@ async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Chec
         "JSX and TSX are supported for editing and tracing. Use a node:test entry that needs no JSX transform."
     );
     ensure!(
+        !cfg!(windows) || image.is_some(),
+        "not supported on Windows: isolated native checks. Use TOTEMCLI_VERIFY_IMAGE with a local Docker image, or run tests outside TotemCLI."
+    );
+    ensure!(
         cfg!(target_os = "macos") || image.is_some(),
         "Isolated checks require macOS or a local TOTEMCLI_VERIFY_IMAGE for Python and Node.js"
     );

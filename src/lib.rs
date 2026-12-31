@@ -26,7 +26,17 @@ pub fn dimensions() -> (usize, usize) {
         .and_then(|s| s.parse().ok())
         .unwrap_or(80)
         .min(4096);
-    (width, 0)
+    // Windows has no tcgetwinsize here yet; LINES lets callers still report
+    // a row count. A missing value stays 0 and disables row-dependent art.
+    #[cfg(not(unix))]
+    let height = env::var("LINES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+        .min(4096);
+    #[cfg(unix)]
+    let height = 0;
+    (width, height)
 }
 
 // Scroll the previous command into history once. Never erase the scrollback

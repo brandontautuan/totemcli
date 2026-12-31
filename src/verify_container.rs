@@ -32,6 +32,9 @@ fn socket() -> Result<PathBuf> {
 
 #[cfg(not(unix))]
 fn socket() -> Result<PathBuf> {
+    if cfg!(windows) {
+        bail!("not supported on Windows: container verification requires a local Unix socket")
+    }
     bail!("Container verification requires a local Unix socket")
 }
 

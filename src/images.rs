@@ -64,7 +64,7 @@ $.NSFileHandle.fileHandleWithStandardOutput.writeData(data)
     Ok(result.stdout)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), unix))]
 fn clipboard() -> Result<Vec<u8>> {
     use std::{
         io::Read,
@@ -102,6 +102,15 @@ fn clipboard() -> Result<Vec<u8>> {
         "Copy a PNG up to 8 MiB or drop an image here."
     );
     Ok(bytes)
+}
+
+// Windows image paste is not implemented yet. Text clipboard stays with
+// rustyline; local files can still be dropped or passed with /image PATH.
+#[cfg(not(any(target_os = "macos", unix)))]
+fn clipboard() -> Result<Vec<u8>> {
+    bail!(
+        "not supported on Windows: clipboard image paste. Drop a PNG or JPEG path in the prompt, or use /image PATH."
+    )
 }
 
 // Only recognize a local image dropped on its own line. Never interpret a

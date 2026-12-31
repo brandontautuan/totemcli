@@ -107,7 +107,9 @@ fn read_key() -> Result<Secret> {
 
 #[cfg(not(unix))]
 fn read_key() -> Result<Secret> {
-    bail!("Use TOTEMCLI_BASE_URL and TOTEMCLI_API_KEY on this platform.")
+    bail!(
+        "not supported on Windows: hidden API key prompt. Use TOTEMCLI_BASE_URL and TOTEMCLI_API_KEY in your environment."
+    )
 }
 
 fn choices() -> Vec<(String, String)> {

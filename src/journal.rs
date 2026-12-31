@@ -293,9 +293,22 @@ impl Journal {
     }
 }
 
+// HOME on Unix. Windows sets USERPROFILE instead; Git Bash may also set HOME.
+pub(crate) fn home() -> Option<PathBuf> {
+    env::var_os("HOME").map(PathBuf::from).or({
+        #[cfg(windows)]
+        {
+            env::var_os("USERPROFILE").map(PathBuf::from)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    })
+}
+
 pub(crate) fn private_dir() -> Result<PathBuf> {
-    let home = env::var_os("HOME").context("No private home directory")?;
-    let home = PathBuf::from(home);
+    let home = home().context("No private home directory")?;
     ensure!(home.is_absolute(), "Expected an absolute HOME directory");
     Ok(home.canonicalize()?.join(".totemcode"))
 }
@@ -308,6 +321,8 @@ pub(crate) fn ensure_private(dir: &Path, create: bool) -> Result<()> {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
+        #[cfg(not(unix))]
+        let _ = &mut builder;
         builder.create(dir)?;
     }
     ensure!(
@@ -470,6 +485,7 @@ fn list_sessions_sanitizes_fields_and_notes_skips() -> Result<()> {
         .to_string(),
     )?;
     // A symlink, a directory and a bad name are skipped -- each with a note.
+    // Creating symlinks needs privileges on Windows, so that case is Unix-only.
     #[cfg(unix)]
     std::os::unix::fs::symlink(root.join("tabbed.json"), root.join("linked.json"))?;
     fs::create_dir(root.join("dir.json"))?;
@@ -479,9 +495,10 @@ fn list_sessions_sanitizes_fields_and_notes_skips() -> Result<()> {
     assert_eq!(sessions[0].root, "/tmp/a b c");
     assert_eq!(sessions[0].model, "mo del x");
     assert!(!sessions[0].root.contains(['\t', '\n', '\r']));
+    #[cfg(unix)]
     assert!(skipped.iter().any(|n| n.contains("linked")), "{skipped:?}");
     assert!(skipped.iter().any(|n| n.contains("dir")), "{skipped:?}");
-    assert_eq!(skipped.len(), 3, "{skipped:?}");
+    assert_eq!(skipped.len(), if cfg!(unix) { 3 } else { 2 }, "{skipped:?}");
     Ok(())
 }
 

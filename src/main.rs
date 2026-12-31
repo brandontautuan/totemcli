@@ -2026,7 +2026,7 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
         choices: Vec::new(),
     };
     let mut startup_warning = None;
-    if !offline && env::var_os("HOME").is_some() {
+    if !offline && journal::home().is_some() {
         match provider::pool::Pool::load() {
             Ok(pool) => session.provider.pool = pool,
             Err(e)
@@ -2120,12 +2120,12 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
         && !resuming
         && !explicit_model
         && session.state.model.is_empty()
-        && env::var_os("HOME").is_some()
+        && journal::home().is_some()
         && let Err(e) = session.provider.restore_connection()
     {
         startup_warning = Some(format!("  Ignoring saved API · {e}"));
     }
-    if interactive && !resuming && env::var_os("HOME").is_some() {
+    if interactive && !resuming && journal::home().is_some() {
         let scope = journal::preference_scope(&session.provider, &session.profiles)?;
         match journal::default_model(&session.provider.base, &scope) {
             Ok(Some((model, settings, fallback_solo)))

@@ -244,6 +244,8 @@ fn claude_stream_limit_requires_a_fresh_failure() {
 // the worker's group on cancellation while the leader is still ours to reap.
 pub(crate) struct Worker(pub(crate) tokio::process::Child);
 
+// On Windows there is no process group to signal. `kill_on_drop(true)` on
+// every spawned worker still terminates the direct child and its helpers.
 #[cfg(unix)]
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -333,7 +335,7 @@ impl Adapter {
             Self::Codex => {
                 let dir = env::var_os("CODEX_HOME")
                     .map(PathBuf::from)
-                    .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")));
+                    .or_else(|| crate::journal::home().map(|h| h.join(".codex")));
                 if let Some(dir) = &dir
                     && let Ok(Some(data)) = crate::journal::personal_file(&dir.join("config.toml"))
                     && let Ok(text) = std::str::from_utf8(&data)
@@ -449,6 +451,8 @@ impl Adapter {
         let mut directory = tempfile::Builder::new();
         #[cfg(unix)]
         directory.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        #[cfg(not(unix))]
+        let _ = &mut directory;
         let dir = directory.tempdir()?;
         let structured = matches!(self, Self::Claude) && !images.is_empty();
         let review = matches!(self, Self::Claude) && output == Output::Review;

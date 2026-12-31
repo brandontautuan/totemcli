@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 use std::{
     env,
     io::{BufRead, Write},
-    path::PathBuf,
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -62,7 +61,14 @@ impl Tunnel {
 
 impl Link {
     async fn start() -> Result<Self> {
-        let home = PathBuf::from(env::var_os("HOME").context("Missing HOME")?);
+        // The connector is a POSIX shell script (`connect.sh`) that speaks the
+        // internal router protocol. Windows has no equivalent yet.
+        if cfg!(windows) {
+            anyhow::bail!(
+                "not supported on Windows: AWS router connector (connect.sh). Solo work is still available."
+            );
+        }
+        let home = crate::journal::home().context("Missing HOME")?;
         ensure!(home.is_absolute(), "Expected an absolute home directory");
         let connector = home.join(".local/share/totemcode/connect.sh");
         let meta = connector
