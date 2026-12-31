@@ -255,6 +255,8 @@ fn normalize(path: &Path) -> Option<std::path::PathBuf> {
 
 // Resolve only direct local modules. Package managers and dynamic imports
 // are left to explicit selection. A missing module stops verification.
+mod rust;
+
 // `loaded` holds the files reached through #[path] during one traversal. Rust
 // looks for their child modules beside them, as it does for mod.rs.
 fn imports(
@@ -299,56 +301,39 @@ fn imports(
     if file.path.ends_with(".py") {
         python_imports(&file.text, parent, add);
     } else {
-        // A #[path] attribute applies to the next module, on this line or below.
-        let mut explicit = None;
-        for mut line in file.text.lines().map(str::trim) {
-            while let Some((attribute, rest)) = line
-                .strip_prefix("#[")
-                .and_then(|attribute| attribute.split_once(']'))
-            {
-                if let Some(value) = attribute.trim().strip_prefix("path") {
-                    explicit = value
-                        .trim_start()
-                        .strip_prefix('=')
-                        .and_then(|v| v.trim().strip_prefix('"')?.strip_suffix('"'));
-                }
-                line = rest.trim_start();
-            }
-            if line.is_empty() || line.starts_with("//") {
-                continue;
-            }
-            let path = explicit.take();
-            if let Some(rest) = line.strip_prefix("pub") {
-                let rest = rest.trim_start();
-                line = match rest.strip_prefix('(').and_then(|r| r.split_once(')')) {
-                    Some((_, after)) => after.trim_start(),
-                    None => rest,
-                };
-            }
-            let Some((name, _)) = line.strip_prefix("mod ").and_then(|m| m.split_once(';')) else {
-                continue;
+        // Rust looks for child modules beside lib.rs, mod.rs, crate roots and
+        // files loaded through #[path], and otherwise in a folder named after the file.
+        let children = if matches!(
+            here.file_name().unwrap().to_str(),
+            Some("lib.rs" | "main.rs" | "mod.rs")
+        ) || entry(&file.path)
+            || loaded.contains(&file.path)
+        {
+            parent.to_path_buf()
+        } else {
+            parent.join(here.file_stem().unwrap())
+        };
+        for module in rust::modules(&file.text) {
+            let mut base = children.clone();
+            base.extend(&module.inline);
+            // Outside inline modules, #[path] is relative to the file's own folder.
+            let explicit = if module.inline.is_empty() {
+                parent
+            } else {
+                &base
             };
-            if let Some(path) = path {
-                if let Some(target) = normalize(&parent.join(path))
+            for path in module.path.iter().chain(&module.alternatives) {
+                if let Some(target) = normalize(&explicit.join(path))
                     && let Some(target) = target.to_str()
                 {
                     loaded.insert(target.to_owned());
                 }
-                add(parent, path);
-                continue;
+                add(explicit, path);
             }
-            let base = if matches!(
-                here.file_name().unwrap().to_str(),
-                Some("lib.rs" | "main.rs" | "mod.rs")
-            ) || entry(&file.path)
-                || loaded.contains(&file.path)
-            {
-                parent.to_path_buf()
-            } else {
-                parent.join(here.file_stem().unwrap())
-            };
-            add(&base, &format!("{name}.rs"));
-            add(&base, &format!("{name}/mod.rs"));
+            if module.path.is_none() {
+                add(&base, &format!("{}.rs", module.name));
+                add(&base, &format!("{}/mod.rs", module.name));
+            }
         }
     }
     edges
@@ -706,4 +691,55 @@ fn children_of_a_path_module_are_found_beside_it() {
     let child = source("src/impls/calc.rs", "mod helper;\n");
     let found: Vec<_> = imports(&child, &mut loaded, |_| true).into_iter().collect();
     assert_eq!(found, ["src/impls/helper.rs", "src/impls/helper/mod.rs"]);
+}
+
+#[test]
+fn raw_and_conditional_path_attributes_are_followed() {
+    for (attribute, expected) in [
+        ("path = r\"impls/calc.rs\"", vec!["src/impls/calc.rs"]),
+        ("path = r#\"impls/calc.rs\"#", vec!["src/impls/calc.rs"]),
+        (
+            "cfg_attr(unix, path = \"impls/calc.rs\")",
+            vec!["src/calc.rs", "src/calc/mod.rs", "src/impls/calc.rs"],
+        ),
+    ] {
+        let file = Source {
+            path: "src/lib.rs".into(),
+            text: format!("#[{attribute}]\nmod calc;\n"),
+            create: false,
+        };
+        let found: Vec<_> = imports(&file, &mut BTreeSet::new(), |_| true)
+            .into_iter()
+            .collect();
+        assert_eq!(found, expected, "{attribute}");
+    }
+}
+
+#[test]
+fn modules_are_resolved_through_inline_blocks_and_comments() {
+    for (text, expected) in [
+        (
+            "mod outer {\n    pub mod calc;\n}\n",
+            vec!["src/outer/calc.rs", "src/outer/calc/mod.rs"],
+        ),
+        (
+            "mod outer { const B: char = '}'; /* } */ pub mod r#calc; }\n",
+            vec!["src/outer/calc.rs", "src/outer/calc/mod.rs"],
+        ),
+        (
+            "#[cfg_attr(\n    unix,\n    path = \"impls/calc.rs\"\n)]\n/* why */\nmod calc;\n",
+            vec!["src/calc.rs", "src/calc/mod.rs", "src/impls/calc.rs"],
+        ),
+        ("const HELP: &str = r#\"\nmod calc;\n\"#;\n", vec![]),
+    ] {
+        let file = Source {
+            path: "src/lib.rs".into(),
+            text: text.into(),
+            create: false,
+        };
+        let found: Vec<_> = imports(&file, &mut BTreeSet::new(), |_| true)
+            .into_iter()
+            .collect();
+        assert_eq!(found, expected, "{text}");
+    }
 }
