@@ -203,6 +203,31 @@ fn platform() -> String {
     format!("{os} · {}", env::consts::ARCH)
 }
 
+fn on_wsl() -> bool {
+    cfg!(target_os = "linux")
+        && std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .is_ok_and(|release| release.to_ascii_lowercase().contains("microsoft"))
+}
+
+// WSL adds the Windows PATH by default, and every file on a mounted drive looks
+// executable. An npm install on Windows can then hide a missing Linux one.
+fn on_windows_drive(path: &Path) -> bool {
+    path.strip_prefix("/mnt")
+        .ok()
+        .and_then(|rest| rest.components().next())
+        .and_then(|drive| drive.as_os_str().to_str())
+        .is_some_and(|drive| drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic())
+}
+
+fn native_status(version: Option<&str>, windows_copy: bool) -> String {
+    match (version, windows_copy) {
+        (Some(version), false) => format!("installed · {version}"),
+        (Some(version), true) => format!("Windows copy · {version}"),
+        (None, false) => "installed · version unavailable".to_owned(),
+        (None, true) => "Windows copy did not run · install it inside WSL".to_owned(),
+    }
+}
+
 fn env_names() -> Vec<String> {
     let mut names: Vec<String> = env::vars_os()
         .filter_map(|(key, _)| key.into_string().ok())
@@ -404,6 +429,7 @@ pub fn run() -> bool {
 
     lines.push(String::new());
     lines.push("Native CLIs".to_owned());
+    let wsl = on_wsl();
     for adapter in Adapter::ALL {
         let name = adapter.program();
         let Some(path) = adapter.executable() else {
@@ -411,11 +437,11 @@ pub fn run() -> bool {
             continue;
         };
         let output = probe(&path, &["--version"], VERSION_TIMEOUT, &[]);
-        let shown = output
-            .as_deref()
-            .and_then(version)
-            .unwrap_or("version unavailable");
-        lines.push(format!("  {name:<12}installed · {shown}"));
+        let status = native_status(
+            output.as_deref().and_then(version),
+            wsl && on_windows_drive(&path),
+        );
+        lines.push(format!("  {name:<12}{status}"));
     }
 
     lines.push(String::new());
@@ -438,7 +464,7 @@ pub fn run() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_line, run_capture, version};
+    use super::{first_line, native_status, on_windows_drive, run_capture, version};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -454,6 +480,41 @@ mod tests {
         ] {
             assert_eq!(version(diagnostic), None);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_drives_are_told_apart_from_other_mounts() {
+        use std::path::Path;
+        for path in [
+            "/mnt/c/Users/me/AppData/Roaming/npm/codex",
+            "/mnt/D/tools/claude",
+        ] {
+            assert!(on_windows_drive(Path::new(path)), "{path}");
+        }
+        for path in [
+            "/usr/bin/codex",
+            "/home/me/mnt/c/codex",
+            "/mnt/data/bin/codex",
+            "/mnt/1/codex",
+            "/mnt",
+        ] {
+            assert!(!on_windows_drive(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_windows_copy_that_cannot_run_is_not_reported_as_installed() {
+        assert_eq!(native_status(Some("1.2.3"), false), "installed · 1.2.3");
+        assert_eq!(
+            native_status(None, false),
+            "installed · version unavailable"
+        );
+        assert_eq!(native_status(Some("1.2.3"), true), "Windows copy · 1.2.3");
+        assert_eq!(
+            native_status(None, true),
+            "Windows copy did not run · install it inside WSL"
+        );
     }
 
     #[cfg(unix)]
