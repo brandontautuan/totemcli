@@ -5,6 +5,8 @@ pub(super) struct Module {
     pub name: String,
     // Enclosing inline modules, outermost first.
     pub inline: Vec<String>,
+    // The outermost inline module has #[path], which starts at the file's folder.
+    pub rooted: bool,
     pub path: Option<String>,
     // cfg_attr paths are conditional, so the default location still applies.
     pub alternatives: Vec<String>,
@@ -20,8 +22,9 @@ enum Token {
 pub(super) fn modules(source: &str) -> Vec<Module> {
     let tokens = tokenize(source);
     let mut found = Vec::new();
-    // One entry per open brace: the name, when it opens an inline module.
-    let mut braces: Vec<Option<String>> = Vec::new();
+    // One entry per open brace. An inline module has its folder and whether
+    // #[path] named that folder.
+    let mut braces: Vec<Option<(String, bool)>> = Vec::new();
     let (mut path, mut alternatives) = (None, Vec::new());
     let mut i = 0;
     while i < tokens.len() {
@@ -54,12 +57,15 @@ pub(super) fn modules(source: &str) -> Vec<Module> {
                     match tokens.get(i + 2) {
                         Some(Token::Mark(';')) => found.push(Module {
                             name: name.clone(),
-                            inline: braces.iter().flatten().cloned().collect(),
+                            inline: braces.iter().flatten().map(|b| b.0.clone()).collect(),
+                            rooted: braces.iter().flatten().next().is_some_and(|b| b.1),
                             path: path.take(),
                             alternatives: std::mem::take(&mut alternatives),
                         }),
                         Some(Token::Mark('{')) => {
-                            braces.push(Some(path.take().unwrap_or_else(|| name.clone())));
+                            let explicit = path.take();
+                            let named = explicit.is_some();
+                            braces.push(Some((explicit.unwrap_or_else(|| name.clone()), named)));
                             alternatives.clear();
                         }
                         _ => {}

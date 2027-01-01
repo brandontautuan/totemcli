@@ -314,7 +314,11 @@ fn imports(
             parent.join(here.file_stem().unwrap())
         };
         for module in rust::modules(&file.text) {
-            let mut base = children.clone();
+            let mut base = if module.rooted {
+                parent.to_path_buf()
+            } else {
+                children.clone()
+            };
             base.extend(&module.inline);
             // Outside inline modules, #[path] is relative to the file's own folder.
             let explicit = if module.inline.is_empty() {
@@ -742,4 +746,17 @@ fn modules_are_resolved_through_inline_blocks_and_comments() {
             .collect();
         assert_eq!(found, expected, "{text}");
     }
+}
+
+#[test]
+fn path_on_an_inline_module_starts_at_the_file_folder() {
+    let file = Source {
+        path: "src/a.rs".into(),
+        text: "#[path = \"impls\"]\nmod outer { mod calc; }\n".into(),
+        create: false,
+    };
+    let found: Vec<_> = imports(&file, &mut BTreeSet::new(), |_| true)
+        .into_iter()
+        .collect();
+    assert_eq!(found, ["src/impls/calc.rs", "src/impls/calc/mod.rs"]);
 }
