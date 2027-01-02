@@ -47,6 +47,13 @@ pub fn describe(model: &str) -> String {
 // Classify bounded diagnostics locally. Stderr can contain prompts, keys
 // and project data, so only predefined guidance may reach the terminal.
 pub fn diagnostic(data: &[u8]) -> Option<&'static str> {
+    classify(
+        data,
+        "Unsupported CLI option. Check the installed CLI version.",
+    )
+}
+
+fn classify(data: &[u8], unsupported_option: &'static str) -> Option<&'static str> {
     let text = String::from_utf8_lossy(data).to_lowercase();
     let has = |terms: &[&str]| terms.iter().any(|s| text.contains(s));
     if has(&["model_not_found", "unsupported_model", "unknown model"])
@@ -95,7 +102,7 @@ pub fn diagnostic(data: &[u8]) -> Option<&'static str> {
         "unknown option",
         "unrecognized option",
     ]) {
-        Some("Unsupported CLI option. Check the installed CLI version.")
+        Some(unsupported_option)
     } else {
         None
     }
@@ -654,7 +661,14 @@ impl Adapter {
                 .context(format!("{label} · {} · {limit}", describe(model))));
         }
         if !status.success() || text.trim().is_empty() || written.is_err() {
-            let help = diagnostic(&stderr).or_else(|| diagnostic(text.as_bytes())).unwrap_or(
+            let explain = |data: &[u8]| match self {
+                Self::Claude => classify(
+                    data,
+                    "Unsupported CLI option. Update Claude Code and run `totemcli doctor` to check the installed version.",
+                ),
+                _ => diagnostic(data),
+            };
+            let help = explain(&stderr).or_else(|| explain(text.as_bytes())).unwrap_or(
                 "No usable reply. Check the installed CLI version, login and model availability.");
             anyhow::bail!("{label} · {} · {status} · {help}", describe(model));
         }
