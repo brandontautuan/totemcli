@@ -2660,6 +2660,31 @@ time.sleep(12)
         self.assertLess(len(failed.stderr), 600)
         self.assertFalse(self.server.calls)
 
+    def test_claude_unsupported_option_suggests_an_upgrade(self):
+        adapter = self.root.parent / "claude"
+        self.env["PATH"] = str(self.root.parent)
+        adapter.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "if '--restricted' in sys.argv:\n"
+            "    sys.stderr.write(\"PRIVATE TEXT\\nerror: unknown option '--restricted'\\n\")\n"
+            "    sys.exit(1)\n"
+            "print('UNRESTRICTED REPLY')\n"
+        )
+        adapter.chmod(0o700)
+        failed = subprocess.run(
+            [CLI, "--model", "cli:claude", "short task"],
+            env=self.env,
+            cwd=self.root,
+            text=True,
+            capture_output=True,
+            timeout=4,
+        )
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertNotIn("PRIVATE TEXT", failed.stdout + failed.stderr)
+        self.assertFalse(self.server.calls)
+        self.assertIn("Update Claude Code", failed.stderr)
+
     @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
     def test_unrunnable_dependencies_do_not_dispatch(self):
         flags = [
